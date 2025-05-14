@@ -3,6 +3,8 @@ use ratatui::{Frame, text::Text};
 use tracing::{Level, debug};
 use tracing_subscriber::FmtSubscriber;
 
+const DEBUG_MODE: bool = true;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let subscriber = FmtSubscriber::builder()
@@ -11,6 +13,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
     debug!("Created the tracing subscriber");
+
+    if DEBUG_MODE {
+        return Ok(());
+    }
 
     let mut terminal = ratatui::init();
     loop {
