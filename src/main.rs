@@ -1,7 +1,8 @@
 use crossterm::event::{self, Event};
 use ratatui::{Frame, text::Text};
 
-fn main() {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = ratatui::init();
     loop {
         terminal.draw(draw).expect("failed to draw frame");
@@ -10,6 +11,7 @@ fn main() {
         }
     }
     ratatui::restore();
+    Ok(())
 }
 
 fn draw(frame: &mut Frame) {
