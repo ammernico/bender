@@ -1,10 +1,12 @@
 use tracing::{Level, debug};
 use tracing_subscriber::FmtSubscriber;
 
+mod helpers;
+
 const TIME_ENTRIES_DIR_REL: &str = ".sctime";
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::TRACE)
         .finish();
@@ -17,4 +19,9 @@ async fn main() {
         home
     };
     debug!("time_entries_dir: {:?}", time_entries_dir);
+
+    let entries = helpers::fs::get_dir_entries(&time_entries_dir);
+    debug!("Found the following entries in the time dir: {:?}", entries);
+
+    Ok(())
 }
