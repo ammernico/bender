@@ -1,4 +1,6 @@
+use tracing::debug;
+
 #[tokio::main]
 async fn main() {
-    println!("Hello, world!");
+    debug!("Hello, world!");
 }
