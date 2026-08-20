@@ -42,9 +42,7 @@ async fn main() -> anyhow::Result<()> {
     for year in year_entries {
         let mut year = archive::Year::new(year.to_path_buf());
 
-        for i in 1..12 {
-            year.load_month(i)?;
-        }
+        year.load_months()?;
         debug!("year: {:#?}", year);
     }
 

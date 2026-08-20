@@ -44,6 +44,13 @@ impl Year {
         }
     }
 
+    pub fn load_months(&mut self) -> io::Result<()> {
+        for m in 1..12 {
+            self.load_month(m)?;
+        }
+        Ok(())
+    }
+
     /// Lazy load a specific month (1-indexed: 1 = Jan, 12 = Dec)
     pub fn load_month(&mut self, month_num: u32) -> io::Result<()> {
         if !(1..=12).contains(&month_num) {
@@ -62,26 +69,24 @@ impl Year {
 
         let mut month_data = Month::new();
 
-        if self.year_path.is_dir() {
-            for entry in fs::read_dir(&self.year_path)? {
-                let entry = entry?;
-                let path = entry.path();
+        for entry in fs::read_dir(&self.year_path)? {
+            let entry = entry?;
+            let path = entry.path();
 
-                // 1. Filter out non-XML files immediately
-                if path.extension().and_then(|ext| ext.to_str()) != Some("xml") {
-                    continue;
-                }
+            // 1. Filter out non-XML files immediately
+            if path.extension().and_then(|ext| ext.to_str()) != Some("xml") {
+                continue;
+            }
 
-                // 2. Extract and parse filename matching "zeit-YYYY-MM-DD.xml"
-                if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
-                    && let Ok(date) = NaiveDate::parse_from_str(file_name, "zeit-%Y-%m-%d.xml")
-                {
-                    // 3. Match the month and insert into the target slot
-                    if date.month() == month_num {
-                        let day_idx = (date.day() - 1) as usize;
-                        if day_idx < 31 {
-                            month_data.days[day_idx] = Some(path);
-                        }
+            // 2. Extract and parse filename matching "zeit-YYYY-MM-DD.xml"
+            if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+                && let Ok(date) = NaiveDate::parse_from_str(file_name, "zeit-%Y-%m-%d.xml")
+            {
+                // 3. Match the month and insert into the target slot
+                if date.month() == month_num {
+                    let day_idx = (date.day() - 1) as usize;
+                    if day_idx < 31 {
+                        month_data.days[day_idx] = Some(path);
                     }
                 }
             }
