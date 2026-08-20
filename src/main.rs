@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use tracing::{Level, debug};
 use tracing_subscriber::FmtSubscriber;
 
@@ -20,8 +22,18 @@ async fn main() -> anyhow::Result<()> {
     };
     debug!("time_entries_dir: {:?}", time_entries_dir);
 
-    let entries = helpers::fs::get_dir_entries(&time_entries_dir);
+    let entries = helpers::fs::get_dir_entries(&time_entries_dir)?;
     debug!("Found the following entries in the time dir: {:?}", entries);
+
+    let dir_entries: Vec<&PathBuf> = entries.iter().filter(|e| e.is_dir()).collect();
+    let year_entries: Vec<&&PathBuf> = dir_entries
+        .iter()
+        .filter(|d| helpers::time::is_year_dir(d))
+        .collect();
+    debug!(
+        "Found the following checked in year directories: {:?}",
+        year_entries,
+    );
 
     Ok(())
 }
