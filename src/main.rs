@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use tracing::{Level, debug};
 use tracing_subscriber::FmtSubscriber;
 
+mod archive;
 mod helpers;
 
 const TIME_ENTRIES_DIR_REL: &str = ".sctime";
@@ -25,6 +26,9 @@ async fn main() -> anyhow::Result<()> {
     let entries = helpers::fs::get_dir_entries(&time_entries_dir)?;
     debug!("Found the following entries in the time dir: {:?}", entries);
 
+    let not_check_in: Vec<&PathBuf> = entries.iter().filter(|e| e.is_file()).collect();
+    debug!("Files which are not checked in yet: {:?}", not_check_in);
+
     let dir_entries: Vec<&PathBuf> = entries.iter().filter(|e| e.is_dir()).collect();
     let year_entries: Vec<&&PathBuf> = dir_entries
         .iter()
@@ -34,6 +38,15 @@ async fn main() -> anyhow::Result<()> {
         "Found the following checked in year directories: {:?}",
         year_entries,
     );
+
+    for year in year_entries {
+        let mut year = archive::Year::new(year.to_path_buf());
+
+        for i in 1..12 {
+            year.load_month(i)?;
+        }
+        debug!("year: {:#?}", year);
+    }
 
     Ok(())
 }
