@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration as StdDuration;
 
-use chrono::{Datelike, Duration, IsoWeek, Local, NaiveDate, Weekday};
+use chrono::{Datelike, Duration, IsoWeek, Local, NaiveDate, Utc, Weekday};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -10,6 +11,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::config::Config;
+use crate::tracker::{FlushReport, Tracker};
 use crate::xml::{self, SctimeFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,35 +26,56 @@ pub enum ViewMode {
 enum Focus {
     Days,
     Entries,
+    Accounts,
 }
 
 pub struct App {
     days: Vec<(NaiveDate, PathBuf)>,
     cache: HashMap<NaiveDate, Result<SctimeFile, String>>,
+    config: Config,
+    config_path: Option<PathBuf>,
+    tracker: Tracker,
     mode: ViewMode,
     anchor: NaiveDate,
     focus: Focus,
     days_state: TableState,
     entries_state: TableState,
+    accounts_state: TableState,
+    status_message: Option<(String, bool)>,
     should_quit: bool,
 }
 
 impl App {
-    pub fn new(mut days: Vec<(NaiveDate, PathBuf)>) -> Self {
+    pub fn new(
+        mut days: Vec<(NaiveDate, PathBuf)>,
+        config: Config,
+        config_path: Option<PathBuf>,
+        sctime_dir: PathBuf,
+    ) -> Self {
         days.sort_by_key(|(date, _)| *date);
         let anchor = days
             .last()
             .map(|(date, _)| *date)
             .unwrap_or_else(|| Local::now().date_naive());
 
+        let mut accounts_state = TableState::default();
+        if !config.accounts.is_empty() {
+            accounts_state.select(Some(0));
+        }
+
         let mut app = Self {
             days,
             cache: HashMap::new(),
+            config,
+            config_path,
+            tracker: Tracker::new(sctime_dir),
             mode: ViewMode::Month,
             anchor,
             focus: Focus::Days,
             days_state: TableState::default(),
             entries_state: TableState::default(),
+            accounts_state,
+            status_message: None,
             should_quit: false,
         };
         app.select_last_day_in_period();
@@ -61,7 +85,8 @@ impl App {
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         while !self.should_quit {
             terminal.draw(|frame| self.draw(frame))?;
-            if let Event::Key(key) = event::read()?
+            if event::poll(StdDuration::from_secs(1))?
+                && let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
             {
                 self.handle_key(key);
@@ -70,32 +95,134 @@ impl App {
         Ok(())
     }
 
+    pub fn flush_on_exit(&mut self) -> anyhow::Result<()> {
+        if let Some(report) = self.tracker.stop(Utc::now())? {
+            self.apply_flush_report(report);
+        }
+        Ok(())
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
+            self.request_quit();
             return;
         }
 
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+            KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
             KeyCode::Char('1') => self.set_mode(ViewMode::Year),
             KeyCode::Char('2') => self.set_mode(ViewMode::Month),
             KeyCode::Char('3') => self.set_mode(ViewMode::Week),
             KeyCode::Char('h') | KeyCode::Left => self.prev_period(),
             KeyCode::Char('l') | KeyCode::Right => self.next_period(),
+            KeyCode::Char('a') => self.focus = Focus::Accounts,
+            KeyCode::Char('s') => self.stop_tracking(),
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     Focus::Days => Focus::Entries,
+                    Focus::Entries => Focus::Accounts,
+                    Focus::Accounts => Focus::Days,
+                };
+            }
+            KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::Days => Focus::Accounts,
                     Focus::Entries => Focus::Days,
+                    Focus::Accounts => Focus::Entries,
                 };
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
             KeyCode::Char('g') | KeyCode::Home => self.select_edge(true),
             KeyCode::Char('G') | KeyCode::End => self.select_edge(false),
-            KeyCode::Enter | KeyCode::Char(' ') => self.parse_selected(false),
+            KeyCode::Enter | KeyCode::Char(' ') => match self.focus {
+                Focus::Accounts => self.toggle_selected_account(),
+                Focus::Days | Focus::Entries => self.parse_selected(false),
+            },
             KeyCode::Char('r') => self.parse_selected(true),
             _ => {}
+        }
+    }
+
+    fn request_quit(&mut self) {
+        if let Err(err) = self.flush_on_exit() {
+            self.status_message = Some((format!("Failed to save on exit: {err:#}"), true));
+        }
+        self.should_quit = true;
+    }
+
+    fn toggle_selected_account(&mut self) {
+        let Some(idx) = self.accounts_state.selected() else {
+            return;
+        };
+        let Some(account) = self.config.accounts.get(idx).cloned() else {
+            return;
+        };
+        match self.tracker.toggle_or_switch(idx, account, Utc::now()) {
+            Ok(Some(report)) => self.apply_flush_report(report),
+            Ok(None) => {
+                if let Some(active) = self.tracker.active() {
+                    self.status_message = Some((
+                        format!("Tracking '{}'", active.account.display_name()),
+                        false,
+                    ));
+                } else {
+                    self.status_message = Some(("Stopped tracking (<1s, nothing written)".to_string(), false));
+                }
+            }
+            Err(err) => {
+                self.status_message = Some((format!("Failed to write XML: {err:#}"), true));
+            }
+        }
+    }
+
+    fn stop_tracking(&mut self) {
+        if self.tracker.active().is_none() {
+            return;
+        }
+        match self.tracker.stop(Utc::now()) {
+            Ok(Some(report)) => self.apply_flush_report(report),
+            Ok(None) => {
+                self.status_message = Some(("Stopped tracking (<1s, nothing written)".to_string(), false));
+            }
+            Err(err) => {
+                self.status_message = Some((format!("Failed to write XML: {err:#}"), true));
+            }
+        }
+    }
+
+    fn apply_flush_report(&mut self, report: FlushReport) {
+        let files: Vec<String> = report
+            .updated_days
+            .iter()
+            .map(|(date, path)| {
+                self.upsert_day(*date, path.clone());
+                if self.cache.contains_key(date) {
+                    let parsed = xml::parse_file(path).map_err(|e| format!("{e:#}"));
+                    self.cache.insert(*date, parsed);
+                }
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("zeit-{}.xml", date.format("%Y-%m-%d")))
+            })
+            .collect();
+
+        let msg = format!(
+            "Saved +{} for '{}' → {}",
+            format_duration(report.total_seconds),
+            report.account_name,
+            files.join(", "),
+        );
+        self.status_message = Some((msg, false));
+    }
+
+    fn upsert_day(&mut self, date: NaiveDate, path: PathBuf) {
+        if let Some((_, existing_path)) = self.days.iter_mut().find(|(d, _)| *d == date) {
+            *existing_path = path;
+        } else {
+            self.days.push((date, path));
+            self.days.sort_by_key(|(d, _)| *d);
         }
     }
 
@@ -211,6 +338,10 @@ impl App {
                 let len = self.selected_active_entry_count();
                 move_table_state(&mut self.entries_state, len, delta);
             }
+            Focus::Accounts => {
+                let len = self.config.accounts.len();
+                move_table_state(&mut self.accounts_state, len, delta);
+            }
         }
     }
 
@@ -230,6 +361,16 @@ impl App {
             Focus::Entries => {
                 let len = self.selected_active_entry_count();
                 self.entries_state.select(if len == 0 {
+                    None
+                } else if first {
+                    Some(0)
+                } else {
+                    Some(len - 1)
+                });
+            }
+            Focus::Accounts => {
+                let len = self.config.accounts.len();
+                self.accounts_state.select(if len == 0 {
                     None
                 } else if first {
                     Some(0)
@@ -275,18 +416,153 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        let [header_area, days_area, detail_area, footer_area] = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Percentage(48),
-            Constraint::Percentage(52),
-            Constraint::Length(1),
-        ])
-        .areas(frame.area());
+        let [header_area, tracker_area, days_area, detail_area, accounts_area, footer_area] =
+            Layout::vertical([
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Percentage(38),
+                Constraint::Percentage(36),
+                Constraint::Percentage(26),
+                Constraint::Length(1),
+            ])
+            .areas(frame.area());
 
         self.draw_header(frame, header_area);
+        self.draw_tracker_bar(frame, tracker_area);
         self.draw_days_table(frame, days_area);
         self.draw_detail_pane(frame, detail_area);
+        self.draw_accounts_table(frame, accounts_area);
         self.draw_footer(frame, footer_area);
+    }
+
+    fn draw_tracker_bar(&self, frame: &mut Frame, area: Rect) {
+        let now = Utc::now();
+        let mut spans = Vec::new();
+        if let Some(session) = self.tracker.active() {
+            let started_local = session.started_at.with_timezone(&Local);
+            let elapsed = self.tracker.elapsed_seconds(now);
+            spans.push(Span::styled(
+                " ● TRACKING ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                session.account.display_name().to_string(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw(format!(
+                "  |  started {}  |  elapsed {}",
+                started_local.format("%H:%M:%S"),
+                format_hms(elapsed),
+            )));
+        } else {
+            spans.push(Span::styled(" ○ Idle", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::raw(
+                "  |  Press 'a' then Enter on an account to start tracking",
+            ));
+        }
+
+        if let Some((msg, is_err)) = &self.status_message {
+            spans.push(Span::raw("  |  "));
+            spans.push(Span::styled(
+                msg.clone(),
+                Style::default().fg(if *is_err { Color::Red } else { Color::Cyan }),
+            ));
+        }
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" Time Tracker (writes on switch / stop / quit) ");
+        frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+    }
+
+    fn draw_accounts_table(&mut self, frame: &mut Frame, area: Rect) {
+        let border_style = if self.focus == Focus::Accounts {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default()
+        };
+        let title = match &self.config_path {
+            Some(path) => format!(" Accounts ({}) ", path.display()),
+            None => " Accounts (no config.toml found) ".to_string(),
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .title(title);
+
+        if self.config.accounts.is_empty() {
+            let msg = Paragraph::new(
+                "No accounts configured. Add [[accounts]] entries to ./config.toml or ~/.config/bender/config.toml.",
+            )
+            .block(block)
+            .style(Style::default().fg(Color::DarkGray));
+            frame.render_widget(msg, area);
+            return;
+        }
+
+        let header = Row::new(vec!["#", "Account", "Abteilung", "Konto", "Unterkonto", "Status"])
+            .style(
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            );
+
+        let now = Utc::now();
+        let active_idx = self.tracker.active().map(|s| s.account_index);
+        let active_elapsed = self.tracker.elapsed_seconds(now);
+
+        let rows: Vec<Row> = self
+            .config
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(idx, acc)| {
+                let (status, status_style) = if active_idx == Some(idx) {
+                    (
+                        format!("ACTIVE {}", format_hms(active_elapsed)),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    ("idle".to_string(), Style::default().fg(Color::DarkGray))
+                };
+
+                Row::new(vec![
+                    Cell::from((idx + 1).to_string()),
+                    Cell::from(acc.display_name().to_string()),
+                    Cell::from(acc.abteilung.clone()),
+                    Cell::from(acc.konto.clone()),
+                    Cell::from(acc.unterkonto.clone()),
+                    Cell::from(status).style(status_style),
+                ])
+            })
+            .collect();
+
+        let widths = [
+            Constraint::Length(3),
+            Constraint::Percentage(18),
+            Constraint::Percentage(18),
+            Constraint::Percentage(18),
+            Constraint::Percentage(24),
+            Constraint::Min(16),
+        ];
+
+        let table = Table::new(rows, widths)
+            .header(header)
+            .block(block)
+            .row_highlight_style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("> ");
+
+        frame.render_stateful_widget(table, area, &mut self.accounts_state);
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
@@ -562,15 +838,17 @@ impl App {
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
         let help = Line::from(vec![
             Span::styled(" 1/2/3", Style::default().fg(Color::Yellow)),
-            Span::raw(": Year/Month/Week  "),
+            Span::raw(": Y/M/W  "),
             Span::styled("h/l ←/→", Style::default().fg(Color::Yellow)),
             Span::raw(": Period  "),
             Span::styled("j/k ↑/↓", Style::default().fg(Color::Yellow)),
             Span::raw(": Move  "),
             Span::styled("Enter", Style::default().fg(Color::Yellow)),
-            Span::raw(": Parse day  "),
-            Span::styled("r", Style::default().fg(Color::Yellow)),
-            Span::raw(": Reload  "),
+            Span::raw(": Parse/Switch  "),
+            Span::styled("a", Style::default().fg(Color::Yellow)),
+            Span::raw(": Accounts  "),
+            Span::styled("s", Style::default().fg(Color::Yellow)),
+            Span::raw(": Stop  "),
             Span::styled("Tab", Style::default().fg(Color::Yellow)),
             Span::raw(": Focus  "),
             Span::styled("q", Style::default().fg(Color::Yellow)),
@@ -628,9 +906,22 @@ pub fn format_duration(seconds: i64) -> String {
     }
 }
 
+pub fn format_hms(seconds: i64) -> String {
+    let sign = if seconds < 0 { "-" } else { "" };
+    let abs = seconds.unsigned_abs();
+    let hours = abs / 3600;
+    let minutes = (abs % 3600) / 60;
+    let secs = abs % 60;
+    format!("{sign}{hours:02}:{minutes:02}:{secs:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app(days: Vec<(NaiveDate, PathBuf)>) -> App {
+        App::new(days, Config::default(), None, PathBuf::from("/tmp/bender_unused"))
+    }
 
     fn sample_days() -> Vec<(NaiveDate, PathBuf)> {
         vec![
@@ -665,7 +956,7 @@ mod tests {
 
     #[test]
     fn filters_year_month_and_iso_week() {
-        let mut app = App::new(sample_days());
+        let mut app = test_app(sample_days());
         // Starts in Month mode anchored on the latest date (2026-11-20)
         assert_eq!(app.visible_indices(), vec![2, 3]);
         assert_eq!(app.selected_day().unwrap().0, NaiveDate::from_ymd_opt(2026, 11, 20).unwrap());
@@ -686,7 +977,7 @@ mod tests {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        let mut app = App::new(sample_days());
+        let mut app = test_app(sample_days());
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -727,7 +1018,7 @@ mod tests {
         .unwrap();
 
         let date = NaiveDate::from_ymd_opt(2026, 11, 18).unwrap();
-        let mut app = App::new(vec![(date, file.clone())]);
+        let mut app = test_app(vec![(date, file.clone())]);
         assert!(app.cache.is_empty());
 
         app.parse_selected(false);

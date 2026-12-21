@@ -1,37 +1,40 @@
-use std::path::PathBuf;
+use chrono::NaiveDate;
 
 mod archive;
+mod config;
 mod helpers;
+mod tracker;
 mod tui;
 mod xml;
 
-const TIME_ENTRIES_DIR_REL: &str = ".sctime";
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let time_entries_dir = {
-        let mut home = dirs::home_dir().expect("Failed to find the home directory");
-        home.push(TIME_ENTRIES_DIR_REL);
-        home
-    };
+    let (cfg, config_path) = config::Config::load()?;
+    let sctime_dir = cfg.resolve_sctime_dir();
 
-    let entries = helpers::fs::get_dir_entries(&time_entries_dir)?;
-
-    let dir_entries: Vec<&PathBuf> = entries.iter().filter(|e| e.is_dir()).collect();
-    let year_entries: Vec<&&PathBuf> = dir_entries
-        .iter()
-        .filter(|d| helpers::time::is_year_dir(d))
-        .collect();
+    let entries = helpers::fs::get_dir_entries(&sctime_dir)?;
 
     let mut all_days = Vec::new();
-    for year in year_entries {
-        let mut year = archive::Year::new(year.to_path_buf());
-        year.load_months()?;
-        all_days.extend(year.iter_days());
+    for entry in &entries {
+        if entry.is_file()
+            && entry.extension().and_then(|ext| ext.to_str()) == Some("xml")
+            && let Some(file_name) = entry.file_name().and_then(|n| n.to_str())
+            && let Ok(date) = NaiveDate::parse_from_str(file_name, "zeit-%Y-%m-%d.xml")
+        {
+            all_days.push((date, entry.clone()));
+        } else if entry.is_dir() && helpers::time::is_year_dir(entry) {
+            let mut year = archive::Year::new(entry.clone());
+            year.load_months()?;
+            all_days.extend(year.iter_days());
+        }
     }
 
-    let mut app = tui::App::new(all_days);
-    ratatui::run(|terminal| app.run(terminal))?;
+    let mut app = tui::App::new(all_days, cfg, config_path, sctime_dir);
+    let run_result = ratatui::run(|terminal| app.run(terminal));
+    let flush_result = app.flush_on_exit();
+
+    run_result?;
+    flush_result?;
 
     Ok(())
 }
