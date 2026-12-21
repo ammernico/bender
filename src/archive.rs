@@ -15,6 +15,8 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use crate::xml::{self, SctimeFile};
+
 #[derive(Debug)]
 pub struct Month {
     pub days: [Option<PathBuf>; 31],
@@ -45,10 +47,26 @@ impl Year {
     }
 
     pub fn load_months(&mut self) -> io::Result<()> {
-        for m in 1..12 {
+        for m in 1..=12 {
             self.load_month(m)?;
         }
         Ok(())
+    }
+
+    /// Lazy load and parse a specific day's XML file (month: 1..=12, day: 1..=31).
+    pub fn parse_day(&self, month_num: u32, day_num: u32) -> anyhow::Result<Option<SctimeFile>> {
+        if !(1..=12).contains(&month_num) || !(1..=31).contains(&day_num) {
+            anyhow::bail!("Date out of range: month={month_num}, day={day_num}");
+        }
+
+        let Some(month) = &self.months[(month_num - 1) as usize] else {
+            return Ok(None);
+        };
+        let Some(path) = &month.days[(day_num - 1) as usize] else {
+            return Ok(None);
+        };
+
+        xml::parse_file(path).map(Some)
     }
 
     /// Lazy load a specific month (1-indexed: 1 = Jan, 12 = Dec)

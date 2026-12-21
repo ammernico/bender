@@ -5,6 +5,7 @@ use tracing_subscriber::FmtSubscriber;
 
 mod archive;
 mod helpers;
+mod xml;
 
 const TIME_ENTRIES_DIR_REL: &str = ".sctime";
 
@@ -26,8 +27,8 @@ async fn main() -> anyhow::Result<()> {
     let entries = helpers::fs::get_dir_entries(&time_entries_dir)?;
     debug!("Found the following entries in the time dir: {:?}", entries);
 
-    let not_check_in: Vec<&PathBuf> = entries.iter().filter(|e| e.is_file()).collect();
-    debug!("Files which are not checked in yet: {:?}", not_check_in);
+    let not_checked_in: Vec<&PathBuf> = entries.iter().filter(|e| e.is_file()).collect();
+    debug!("Files which are not checked in yet: {:?}", not_checked_in);
 
     let dir_entries: Vec<&PathBuf> = entries.iter().filter(|e| e.is_dir()).collect();
     let year_entries: Vec<&&PathBuf> = dir_entries
@@ -44,6 +45,19 @@ async fn main() -> anyhow::Result<()> {
 
         year.load_months()?;
         debug!("year: {:#?}", year);
+
+        for month_num in 1..=12 {
+            for day_num in 1..=31 {
+                if let Some(day) = year.parse_day(month_num, day_num)? {
+                    debug!(
+                        "{month_num:02}-{day_num:02}: {} active entries, {}s total ({}s billable)",
+                        day.active_entries().len(),
+                        day.total_seconds(),
+                        day.total_billable_seconds(),
+                    );
+                }
+            }
+        }
     }
 
     Ok(())
