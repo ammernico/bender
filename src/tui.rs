@@ -39,7 +39,6 @@ struct EditPrompt {
     unterkonto: String,
     nummer: u32,
     kommentar: Option<String>,
-    persoenlich: bool,
     input: String,
     error: Option<String>,
 }
@@ -213,7 +212,6 @@ impl App {
             unterkonto: entry.unterkonto.to_string(),
             nummer: entry.nummer,
             kommentar: entry.kommentar.map(str::to_string),
-            persoenlich: entry.persoenlich.unwrap_or(true),
             input: String::new(),
             error: None,
         })
@@ -264,7 +262,6 @@ impl App {
             unterkonto: &data.unterkonto,
             nummer: Some(data.nummer),
             kommentar: data.kommentar.as_deref(),
-            persoenlich: data.persoenlich,
         };
         match xml::adjust_entry_seconds(&data.path, &target, delta_seconds, Utc::now()) {
             Ok(()) => {
@@ -1143,7 +1140,6 @@ fn prompt_to_owned_data(prompt: &EditPrompt) -> EditPrompt {
         unterkonto: prompt.unterkonto.clone(),
         nummer: prompt.nummer,
         kommentar: prompt.kommentar.clone(),
-        persoenlich: prompt.persoenlich,
         input: prompt.input.clone(),
         error: None,
     }
@@ -1428,7 +1424,6 @@ mod tests {
             unterkonto: "Auswertung_2026".to_string(),
             nummer: 0,
             kommentar: Some("work".to_string()),
-            persoenlich: true,
             input: "+15m".to_string(),
             error: Some("sample error".to_string()),
         });

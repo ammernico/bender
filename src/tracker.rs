@@ -97,7 +97,6 @@ impl Tracker {
             unterkonto: &session.account.unterkonto,
             nummer: None,
             kommentar: session.account.kommentar.as_deref(),
-            persoenlich: session.account.persoenlich,
         };
 
         let mut updated_days = Vec::new();

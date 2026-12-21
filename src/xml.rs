@@ -4,9 +4,11 @@ use std::path::Path;
 
 use anyhow::Context;
 use chrono::{DateTime, SecondsFormat, Utc};
-use quick_xml::events::{BytesEnd, BytesStart, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer, XmlVersion};
 use serde::{Deserialize, Deserializer};
+
+pub const BENDER_XML_COMMENT: &str = "bender was here";
 
 /// Identifies the `<abteilung>/<konto>/<unterkonto>` entry to update.
 #[derive(Debug, Clone, Copy)]
@@ -16,14 +18,17 @@ pub struct EntryTarget<'a> {
     pub unterkonto: &'a str,
     pub nummer: Option<u32>,
     pub kommentar: Option<&'a str>,
-    pub persoenlich: bool,
 }
 
 /// Parsed contents of an `sctime` daily XML file (`zeit-YYYY-MM-DD.xml`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename = "sctime")]
 pub struct SctimeFile {
-    #[serde(rename = "@date", default, deserialize_with = "deserialize_opt_rfc3339")]
+    #[serde(
+        rename = "@date",
+        default,
+        deserialize_with = "deserialize_opt_rfc3339"
+    )]
     pub date: Option<DateTime<Utc>>,
     #[serde(rename = "@identifier", default)]
     pub identifier: Option<String>,
@@ -162,8 +167,9 @@ pub fn parse_file(path: &Path) -> anyhow::Result<SctimeFile> {
     parse_xml(&contents).with_context(|| format!("failed to parse XML file '{}'", path.display()))
 }
 
-/// Add `delta_seconds` to the target account entry in `path`, preserving all
-/// existing XML elements and attributes. Creates the file if it does not exist.
+/// Add `delta_seconds` to the target account entry in `path`, adding a bender
+/// XML comment, stripping empty personal-account placeholders from `sctime`,
+/// and omitting `persoenlich` attributes (tracked only in `config.toml`).
 pub fn add_entry_seconds(
     path: &Path,
     target: &EntryTarget<'_>,
@@ -197,12 +203,13 @@ fn write_entry_seconds_impl(
             .with_context(|| format!("failed to read XML file '{}'", path.display()))?
     } else {
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE settings>\n<sctime date=\"{saved_at_str}\">\n <general>\n  <aktives_konto abteilung=\"\" index=\"0\" konto=\"\" unterkonto=\"\"/>\n </general>\n <punchclock/>\n</sctime>\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE settings>\n<!--{BENDER_XML_COMMENT}-->\n<sctime date=\"{saved_at_str}\">\n <general>\n  <aktives_konto abteilung=\"\" index=\"0\" konto=\"\" unterkonto=\"\"/>\n </general>\n <punchclock/>\n</sctime>\n"
         )
     };
 
-    let updated = update_xml_seconds_impl(&existing, target, delta_seconds, &saved_at_str, clamp_zero)
-        .with_context(|| format!("failed to update XML file '{}'", path.display()))?;
+    let updated =
+        update_xml_seconds_impl(&existing, target, delta_seconds, &saved_at_str, clamp_zero)
+            .with_context(|| format!("failed to update XML file '{}'", path.display()))?;
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -226,7 +233,8 @@ fn write_entry_seconds_impl(
 }
 
 /// Pure XML rewrite that adds `delta_seconds` to `target`'s matching `<eintrag>`,
-/// creating any missing hierarchy elements while leaving everything else intact.
+/// tags the file with a bender XML comment, drops empty placeholder entries and
+/// `persoenlich` attributes, and preserves all other real entries and metadata.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn update_xml_add_seconds(
     xml: &str,
@@ -249,6 +257,122 @@ pub fn update_xml_adjust_seconds(
     update_xml_seconds_impl(xml, target, delta_seconds, saved_at_rfc3339, true)
 }
 
+struct RawAbteilung {
+    attrs: Vec<(String, String)>,
+    konten: Vec<RawKonto>,
+}
+
+struct RawKonto {
+    attrs: Vec<(String, String)>,
+    unterkonten: Vec<RawUnterkonto>,
+}
+
+struct RawUnterkonto {
+    attrs: Vec<(String, String)>,
+    eintraege: Vec<RawEintrag>,
+}
+
+struct RawEintrag {
+    attrs: Vec<(String, String)>,
+}
+
+impl RawAbteilung {
+    fn name(&self) -> Option<&str> {
+        attr_value(&self.attrs, "name")
+    }
+}
+
+impl RawKonto {
+    fn name(&self) -> Option<&str> {
+        attr_value(&self.attrs, "name")
+    }
+}
+
+impl RawUnterkonto {
+    fn name(&self) -> Option<&str> {
+        attr_value(&self.attrs, "name")
+    }
+}
+
+impl RawEintrag {
+    fn nummer(&self) -> u32 {
+        attr_value(&self.attrs, "nummer")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0)
+    }
+
+    fn sekunden(&self) -> i64 {
+        attr_value(&self.attrs, "sekunden")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn abzurechnende_sekunden(&self) -> i64 {
+        attr_value(&self.attrs, "abzurechnende_sekunden")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn kommentar(&self) -> Option<&str> {
+        attr_value(&self.attrs, "kommentar")
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sekunden() == 0
+            && self.abzurechnende_sekunden() == 0
+            && self.kommentar().is_none_or(str::is_empty)
+    }
+
+    fn apply_delta(&mut self, delta_seconds: i64, kommentar: Option<&str>, clamp_zero: bool) {
+        let apply = |existing: i64| {
+            if clamp_zero && delta_seconds < 0 {
+                (existing + delta_seconds).max(0)
+            } else {
+                existing + delta_seconds
+            }
+        };
+        let new_sek = apply(self.sekunden()).to_string();
+        let new_abz = apply(self.abzurechnende_sekunden()).to_string();
+        set_attr(&mut self.attrs, "sekunden", &new_sek);
+        set_attr(&mut self.attrs, "abzurechnende_sekunden", &new_abz);
+        if self.kommentar().is_none_or(str::is_empty)
+            && let Some(k) = kommentar
+            && !k.is_empty()
+        {
+            set_attr(&mut self.attrs, "kommentar", k);
+        }
+    }
+}
+
+fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn set_attr(attrs: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if let Some((_, existing)) = attrs.iter_mut().find(|(k, _)| k == key) {
+        *existing = value.to_string();
+    } else {
+        attrs.push((key.to_string(), value.to_string()));
+    }
+}
+
+fn collect_attrs(e: &BytesStart<'_>, drop_keys: &[&str]) -> anyhow::Result<Vec<(String, String)>> {
+    let mut attrs = Vec::new();
+    for attr in e.attributes() {
+        let attr = attr?;
+        let key = attr.key.as_ref();
+        if drop_keys.contains(&key) {
+            continue;
+        }
+        let val = attr.normalized_value(XmlVersion::Explicit1_0)?.into_owned();
+        attrs.push((key.to_string(), val));
+    }
+    Ok(attrs)
+}
+
 fn update_xml_seconds_impl(
     xml: &str,
     target: &EntryTarget<'_>,
@@ -257,393 +381,337 @@ fn update_xml_seconds_impl(
     clamp_zero: bool,
 ) -> anyhow::Result<String> {
     let mut reader = Reader::from_str(xml);
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
     let mut buf = Vec::new();
 
-    let mut cur_abt: Option<String> = None;
-    let mut cur_konto: Option<String> = None;
-    let mut cur_unter: Option<String> = None;
+    let mut prologue: Vec<Event<'static>> = Vec::new();
+    let mut has_bender_comment = false;
+    let mut sctime_attrs: Vec<(String, String)> = Vec::new();
+    let mut other_before: Vec<Vec<Event<'static>>> = Vec::new();
+    let mut other_after: Vec<Vec<Event<'static>>> = Vec::new();
+    let mut abteilungen: Vec<RawAbteilung> = Vec::new();
 
-    let mut found_abt = false;
-    let mut found_konto = false;
-    let mut found_unter = false;
-    let mut updated_eintrag = false;
+    let mut in_sctime = false;
+    let mut saw_abteilung = false;
+    let mut raw_element_depth = 0usize;
+    let mut current_raw_element: Vec<Event<'static>> = Vec::new();
+    let mut cur_abt: Option<RawAbteilung> = None;
+    let mut cur_konto: Option<RawKonto> = None;
+    let mut cur_unter: Option<RawUnterkonto> = None;
 
     loop {
-        match reader.read_event_into(&mut buf)? {
+        let event = reader.read_event_into(&mut buf)?;
+        match event {
             Event::Eof => break,
-            Event::Start(e) => match e.name().as_ref() {
-                "sctime" => {
-                    let updated = with_updated_attr(&e, "date", saved_at_rfc3339)?;
-                    writer.write_event(Event::Start(updated))?;
+            ev if !in_sctime => match ev {
+                Event::Start(e) if e.name().as_ref() == "sctime" => {
+                    sctime_attrs = collect_attrs(&e, &[])?;
+                    in_sctime = true;
                 }
-                "abteilung" => {
-                    let name = get_attr_string(&e, "name")?;
-                    if name.as_deref() == Some(target.abteilung) {
-                        found_abt = true;
-                        found_konto = false;
-                        found_unter = false;
+                Event::Empty(e) if e.name().as_ref() == "sctime" => {
+                    sctime_attrs = collect_attrs(&e, &[])?;
+                    break;
+                }
+                Event::Comment(c) => {
+                    if c.as_ref().contains("bender") {
+                        has_bender_comment = true;
                     }
-                    cur_abt = name;
-                    writer.write_event(Event::Start(e.into_owned()))?;
+                    prologue.push(Event::Comment(c.into_owned()));
+                }
+                Event::Text(t) if t.as_ref().trim().is_empty() => {}
+                other => {
+                    prologue.push(other.into_owned());
+                }
+            },
+            ev if raw_element_depth > 0 => {
+                match &ev {
+                    Event::Start(_) => raw_element_depth += 1,
+                    Event::End(_) => raw_element_depth -= 1,
+                    _ => {}
+                }
+                current_raw_element.push(ev.into_owned());
+                if raw_element_depth == 0 {
+                    if saw_abteilung {
+                        other_after.push(std::mem::take(&mut current_raw_element));
+                    } else {
+                        other_before.push(std::mem::take(&mut current_raw_element));
+                    }
+                }
+            }
+            Event::Start(e) => match e.name().as_ref() {
+                "abteilung" => {
+                    saw_abteilung = true;
+                    cur_abt = Some(RawAbteilung {
+                        attrs: collect_attrs(&e, &[])?,
+                        konten: Vec::new(),
+                    });
                 }
                 "konto" => {
-                    let name = get_attr_string(&e, "name")?;
-                    if cur_abt.as_deref() == Some(target.abteilung)
-                        && name.as_deref() == Some(target.konto)
-                    {
-                        found_konto = true;
-                        found_unter = false;
-                    }
-                    cur_konto = name;
-                    writer.write_event(Event::Start(e.into_owned()))?;
+                    cur_konto = Some(RawKonto {
+                        attrs: collect_attrs(&e, &[])?,
+                        unterkonten: Vec::new(),
+                    });
                 }
                 "unterkonto" => {
-                    let name = get_attr_string(&e, "name")?;
-                    if cur_abt.as_deref() == Some(target.abteilung)
-                        && cur_konto.as_deref() == Some(target.konto)
-                        && name.as_deref() == Some(target.unterkonto)
-                    {
-                        found_unter = true;
-                    }
-                    cur_unter = name;
-                    writer.write_event(Event::Start(e.into_owned()))?;
+                    cur_unter = Some(RawUnterkonto {
+                        attrs: collect_attrs(&e, &["persoenlich"])?,
+                        eintraege: Vec::new(),
+                    });
                 }
                 "eintrag" => {
-                    if !updated_eintrag
-                        && is_target_unterkonto(&cur_abt, &cur_konto, &cur_unter, target)
-                        && matches_entry_nummer(&e, target)?
-                    {
-                        let updated = with_added_seconds(&e, target, delta_seconds, clamp_zero)?;
-                        updated_eintrag = true;
-                        writer.write_event(Event::Start(updated))?;
-                    } else {
-                        writer.write_event(Event::Start(e.into_owned()))?;
+                    if let Some(unter) = &mut cur_unter {
+                        unter.eintraege.push(RawEintrag {
+                            attrs: collect_attrs(&e, &["persoenlich"])?,
+                        });
                     }
-                }
-                "punchclock" => {
-                    if !found_abt {
-                        write_missing_abteilung(&mut writer, target, delta_seconds)?;
-                        found_abt = true;
-                        updated_eintrag = true;
-                    }
-                    writer.write_event(Event::Start(e.into_owned()))?;
                 }
                 _ => {
-                    writer.write_event(Event::Start(e.into_owned()))?;
+                    raw_element_depth = 1;
+                    current_raw_element.push(Event::Start(e.into_owned()));
                 }
             },
             Event::Empty(e) => match e.name().as_ref() {
-                "sctime" => {
-                    let updated = with_updated_attr(&e, "date", saved_at_rfc3339)?;
-                    writer.write_event(Event::Start(updated))?;
-                    write_missing_abteilung(&mut writer, target, delta_seconds)?;
-                    writer.write_event(Event::End(BytesEnd::new("sctime")))?;
-                    found_abt = true;
-                    updated_eintrag = true;
-                }
                 "abteilung" => {
-                    let name = get_attr_string(&e, "name")?;
-                    if name.as_deref() == Some(target.abteilung) {
-                        found_abt = true;
-                        found_konto = true;
-                        found_unter = true;
-                        updated_eintrag = true;
-                        writer.write_event(Event::Start(e.into_owned()))?;
-                        write_missing_konto(&mut writer, target, delta_seconds)?;
-                        writer.write_event(Event::End(BytesEnd::new("abteilung")))?;
-                    } else {
-                        writer.write_event(Event::Empty(e.into_owned()))?;
-                    }
+                    saw_abteilung = true;
+                    abteilungen.push(RawAbteilung {
+                        attrs: collect_attrs(&e, &[])?,
+                        konten: Vec::new(),
+                    });
                 }
                 "konto" => {
-                    let name = get_attr_string(&e, "name")?;
-                    if cur_abt.as_deref() == Some(target.abteilung)
-                        && name.as_deref() == Some(target.konto)
-                    {
-                        found_konto = true;
-                        found_unter = true;
-                        updated_eintrag = true;
-                        writer.write_event(Event::Start(e.into_owned()))?;
-                        write_missing_unterkonto(&mut writer, target, delta_seconds)?;
-                        writer.write_event(Event::End(BytesEnd::new("konto")))?;
-                    } else {
-                        writer.write_event(Event::Empty(e.into_owned()))?;
+                    if let Some(abt) = &mut cur_abt {
+                        abt.konten.push(RawKonto {
+                            attrs: collect_attrs(&e, &[])?,
+                            unterkonten: Vec::new(),
+                        });
                     }
                 }
                 "unterkonto" => {
-                    let name = get_attr_string(&e, "name")?;
-                    if cur_abt.as_deref() == Some(target.abteilung)
-                        && cur_konto.as_deref() == Some(target.konto)
-                        && name.as_deref() == Some(target.unterkonto)
-                    {
-                        found_unter = true;
-                        updated_eintrag = true;
-                        writer.write_event(Event::Start(e.into_owned()))?;
-                        write_eintrag(&mut writer, target, delta_seconds)?;
-                        writer.write_event(Event::End(BytesEnd::new("unterkonto")))?;
-                    } else {
-                        writer.write_event(Event::Empty(e.into_owned()))?;
+                    if let Some(konto) = &mut cur_konto {
+                        konto.unterkonten.push(RawUnterkonto {
+                            attrs: collect_attrs(&e, &["persoenlich"])?,
+                            eintraege: Vec::new(),
+                        });
                     }
                 }
                 "eintrag" => {
-                    if !updated_eintrag
-                        && is_target_unterkonto(&cur_abt, &cur_konto, &cur_unter, target)
-                        && matches_entry_nummer(&e, target)?
-                    {
-                        let updated = with_added_seconds(&e, target, delta_seconds, clamp_zero)?;
-                        updated_eintrag = true;
-                        writer.write_event(Event::Empty(updated))?;
-                    } else {
-                        writer.write_event(Event::Empty(e.into_owned()))?;
+                    if let Some(unter) = &mut cur_unter {
+                        unter.eintraege.push(RawEintrag {
+                            attrs: collect_attrs(&e, &["persoenlich"])?,
+                        });
                     }
-                }
-                "punchclock" => {
-                    if !found_abt {
-                        write_missing_abteilung(&mut writer, target, delta_seconds)?;
-                        found_abt = true;
-                        updated_eintrag = true;
-                    }
-                    writer.write_event(Event::Empty(e.into_owned()))?;
                 }
                 _ => {
-                    writer.write_event(Event::Empty(e.into_owned()))?;
+                    let node = vec![Event::Empty(e.into_owned())];
+                    if saw_abteilung {
+                        other_after.push(node);
+                    } else {
+                        other_before.push(node);
+                    }
                 }
             },
             Event::End(e) => match e.name().as_ref() {
                 "unterkonto" => {
-                    if !updated_eintrag && is_target_unterkonto(&cur_abt, &cur_konto, &cur_unter, target) {
-                        write_eintrag(&mut writer, target, delta_seconds)?;
-                        updated_eintrag = true;
+                    if let (Some(konto), Some(unter)) = (&mut cur_konto, cur_unter.take()) {
+                        konto.unterkonten.push(unter);
                     }
-                    cur_unter = None;
-                    writer.write_event(Event::End(e.into_owned()))?;
                 }
                 "konto" => {
-                    if cur_abt.as_deref() == Some(target.abteilung)
-                        && cur_konto.as_deref() == Some(target.konto)
-                        && !found_unter
-                    {
-                        write_missing_unterkonto(&mut writer, target, delta_seconds)?;
-                        found_unter = true;
-                        updated_eintrag = true;
+                    if let (Some(abt), Some(konto)) = (&mut cur_abt, cur_konto.take()) {
+                        abt.konten.push(konto);
                     }
-                    cur_konto = None;
-                    writer.write_event(Event::End(e.into_owned()))?;
                 }
                 "abteilung" => {
-                    if cur_abt.as_deref() == Some(target.abteilung) && !found_konto {
-                        write_missing_konto(&mut writer, target, delta_seconds)?;
-                        found_konto = true;
-                        updated_eintrag = true;
+                    if let Some(abt) = cur_abt.take() {
+                        abteilungen.push(abt);
                     }
-                    cur_abt = None;
-                    writer.write_event(Event::End(e.into_owned()))?;
                 }
-                "sctime" => {
-                    if !found_abt {
-                        write_missing_abteilung(&mut writer, target, delta_seconds)?;
-                    }
-                    writer.write_event(Event::End(e.into_owned()))?;
-                }
-                _ => {
-                    writer.write_event(Event::End(e.into_owned()))?;
-                }
+                "sctime" => break,
+                _ => {}
             },
-            other => {
-                writer.write_event(other.into_owned())?;
+            Event::Comment(c) => {
+                if c.as_ref().contains("bender") {
+                    has_bender_comment = true;
+                }
             }
+            _ => {}
         }
         buf.clear();
     }
+
+    set_attr(&mut sctime_attrs, "date", saved_at_rfc3339);
+
+    // Apply delta to matching entry, creating missing hierarchy elements as needed.
+    let abt = if let Some(existing) = abteilungen
+        .iter_mut()
+        .find(|a| a.name() == Some(target.abteilung))
+    {
+        existing
+    } else {
+        abteilungen.push(RawAbteilung {
+            attrs: vec![("name".to_string(), target.abteilung.to_string())],
+            konten: Vec::new(),
+        });
+        abteilungen.last_mut().unwrap()
+    };
+
+    let konto = if let Some(existing) = abt
+        .konten
+        .iter_mut()
+        .find(|k| k.name() == Some(target.konto))
+    {
+        existing
+    } else {
+        abt.konten.push(RawKonto {
+            attrs: vec![("name".to_string(), target.konto.to_string())],
+            unterkonten: Vec::new(),
+        });
+        abt.konten.last_mut().unwrap()
+    };
+
+    let unter = if let Some(existing) = konto
+        .unterkonten
+        .iter_mut()
+        .find(|u| u.name() == Some(target.unterkonto))
+    {
+        existing
+    } else {
+        konto.unterkonten.push(RawUnterkonto {
+            attrs: vec![("name".to_string(), target.unterkonto.to_string())],
+            eintraege: Vec::new(),
+        });
+        konto.unterkonten.last_mut().unwrap()
+    };
+
+    let expected_nummer = target.nummer;
+    let eintrag = if let Some(existing) = unter.eintraege.iter_mut().find(|e| match expected_nummer
+    {
+        Some(n) => e.nummer() == n,
+        None => true,
+    }) {
+        existing
+    } else {
+        unter.eintraege.push(RawEintrag {
+            attrs: vec![(
+                "nummer".to_string(),
+                expected_nummer.unwrap_or(0).to_string(),
+            )],
+        });
+        unter.eintraege.last_mut().unwrap()
+    };
+    eintrag.apply_delta(delta_seconds, target.kommentar, clamp_zero);
+
+    // Strip empty placeholder entries (e.g. personal accounts carried over by sctime).
+    for abt in &mut abteilungen {
+        for konto in &mut abt.konten {
+            for unter in &mut konto.unterkonten {
+                unter.eintraege.retain(|e| !e.is_empty());
+            }
+            konto.unterkonten.retain(|u| !u.eintraege.is_empty());
+        }
+        abt.konten.retain(|k| !k.unterkonten.is_empty());
+    }
+    abteilungen.retain(|a| !a.konten.is_empty());
+
+    // Emit clean XML with the bender comment once.
+    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut wrote_comment = has_bender_comment;
+    for ev in prologue {
+        let needs_newline = matches!(ev, Event::Decl(_) | Event::DocType(_) | Event::Comment(_));
+        writer.write_event(ev)?;
+        if needs_newline {
+            writer.write_event(Event::Text(BytesText::new("\n")))?;
+        }
+    }
+    if !wrote_comment {
+        writer.write_event(Event::Comment(BytesText::new(BENDER_XML_COMMENT)))?;
+        writer.write_event(Event::Text(BytesText::new("\n")))?;
+        wrote_comment = true;
+    }
+    let _ = wrote_comment;
+
+    let mut root = BytesStart::new("sctime");
+    for (k, v) in &sctime_attrs {
+        root.push_attribute((k.as_str(), v.as_str()));
+    }
+    writer.write_event(Event::Start(root))?;
+    writer.write_event(Event::Text(BytesText::new("\n")))?;
+
+    for node in other_before {
+        write_raw_node(&mut writer, node)?;
+    }
+
+    for abt in &abteilungen {
+        writer.write_event(Event::Text(BytesText::new(" ")))?;
+        let mut el = BytesStart::new("abteilung");
+        for (k, v) in &abt.attrs {
+            el.push_attribute((k.as_str(), v.as_str()));
+        }
+        writer.write_event(Event::Start(el))?;
+        writer.write_event(Event::Text(BytesText::new("\n")))?;
+
+        for konto in &abt.konten {
+            writer.write_event(Event::Text(BytesText::new("  ")))?;
+            let mut el = BytesStart::new("konto");
+            for (k, v) in &konto.attrs {
+                el.push_attribute((k.as_str(), v.as_str()));
+            }
+            writer.write_event(Event::Start(el))?;
+            writer.write_event(Event::Text(BytesText::new("\n")))?;
+
+            for unter in &konto.unterkonten {
+                writer.write_event(Event::Text(BytesText::new("   ")))?;
+                let mut el = BytesStart::new("unterkonto");
+                for (k, v) in &unter.attrs {
+                    el.push_attribute((k.as_str(), v.as_str()));
+                }
+                writer.write_event(Event::Start(el))?;
+                writer.write_event(Event::Text(BytesText::new("\n")))?;
+
+                for eintrag in &unter.eintraege {
+                    writer.write_event(Event::Text(BytesText::new("    ")))?;
+                    let mut el = BytesStart::new("eintrag");
+                    for (k, v) in &eintrag.attrs {
+                        el.push_attribute((k.as_str(), v.as_str()));
+                    }
+                    writer.write_event(Event::Empty(el))?;
+                    writer.write_event(Event::Text(BytesText::new("\n")))?;
+                }
+
+                writer.write_event(Event::Text(BytesText::new("   ")))?;
+                writer.write_event(Event::End(BytesEnd::new("unterkonto")))?;
+                writer.write_event(Event::Text(BytesText::new("\n")))?;
+            }
+
+            writer.write_event(Event::Text(BytesText::new("  ")))?;
+            writer.write_event(Event::End(BytesEnd::new("konto")))?;
+            writer.write_event(Event::Text(BytesText::new("\n")))?;
+        }
+
+        writer.write_event(Event::Text(BytesText::new(" ")))?;
+        writer.write_event(Event::End(BytesEnd::new("abteilung")))?;
+        writer.write_event(Event::Text(BytesText::new("\n")))?;
+    }
+
+    for node in other_after {
+        write_raw_node(&mut writer, node)?;
+    }
+
+    writer.write_event(Event::End(BytesEnd::new("sctime")))?;
+    writer.write_event(Event::Text(BytesText::new("\n")))?;
 
     let bytes = writer.into_inner().into_inner();
     String::from_utf8(bytes).context("updated XML is not valid UTF-8")
 }
 
-fn is_target_unterkonto(
-    cur_abt: &Option<String>,
-    cur_konto: &Option<String>,
-    cur_unter: &Option<String>,
-    target: &EntryTarget<'_>,
-) -> bool {
-    cur_abt.as_deref() == Some(target.abteilung)
-        && cur_konto.as_deref() == Some(target.konto)
-        && cur_unter.as_deref() == Some(target.unterkonto)
-}
-
-fn get_attr_string(e: &BytesStart<'_>, key: &str) -> anyhow::Result<Option<String>> {
-    match e.try_get_attribute(key)? {
-        Some(attr) => Ok(Some(
-            attr.normalized_value(quick_xml::XmlVersion::Explicit1_0)?
-                .into_owned(),
-        )),
-        None => Ok(None),
-    }
-}
-
-fn with_updated_attr(
-    e: &BytesStart<'_>,
-    key: &str,
-    new_value: &str,
-) -> anyhow::Result<BytesStart<'static>> {
-    let mut updated = BytesStart::new(e.name().as_ref().to_owned());
-    let mut replaced = false;
-    for attr in e.attributes() {
-        let attr = attr?;
-        if attr.key.as_ref() == key {
-            updated.push_attribute((key, new_value));
-            replaced = true;
-        } else {
-            updated.push_attribute(attr);
-        }
-    }
-    if !replaced {
-        updated.push_attribute((key, new_value));
-    }
-    Ok(updated)
-}
-
-fn matches_entry_nummer(e: &BytesStart<'_>, target: &EntryTarget<'_>) -> anyhow::Result<bool> {
-    let Some(expected) = target.nummer else {
-        return Ok(true);
-    };
-    let actual = get_attr_string(e, "nummer")?
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    Ok(actual == expected)
-}
-
-fn with_added_seconds(
-    e: &BytesStart<'_>,
-    target: &EntryTarget<'_>,
-    delta_seconds: i64,
-    clamp_zero: bool,
-) -> anyhow::Result<BytesStart<'static>> {
-    let existing_sek = get_attr_string(e, "sekunden")?
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    let existing_abz = get_attr_string(e, "abzurechnende_sekunden")?
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    let existing_kommentar = get_attr_string(e, "kommentar")?;
-
-    let apply = |existing: i64| {
-        if clamp_zero && delta_seconds < 0 {
-            (existing + delta_seconds).max(0)
-        } else {
-            existing + delta_seconds
-        }
-    };
-    let new_sek = apply(existing_sek).to_string();
-    let new_abz = apply(existing_abz).to_string();
-
-    let mut updated = BytesStart::new("eintrag");
-    let mut has_sek = false;
-    let mut has_abz = false;
-    let mut has_kommentar = false;
-
-    for attr in e.attributes() {
-        let attr = attr?;
-        match attr.key.as_ref() {
-            "sekunden" => {
-                updated.push_attribute(("sekunden", new_sek.as_str()));
-                has_sek = true;
-            }
-            "abzurechnende_sekunden" => {
-                updated.push_attribute(("abzurechnende_sekunden", new_abz.as_str()));
-                has_abz = true;
-            }
-            "kommentar" => {
-                if existing_kommentar.as_deref().unwrap_or("").is_empty()
-                    && let Some(k) = target.kommentar
-                {
-                    updated.push_attribute(("kommentar", k));
-                } else {
-                    updated.push_attribute(attr);
-                }
-                has_kommentar = true;
-            }
-            _ => {
-                updated.push_attribute(attr);
-            }
-        }
-    }
-
-    if !has_sek {
-        updated.push_attribute(("sekunden", new_sek.as_str()));
-    }
-    if !has_abz {
-        updated.push_attribute(("abzurechnende_sekunden", new_abz.as_str()));
-    }
-    if !has_kommentar
-        && let Some(k) = target.kommentar
-        && !k.is_empty()
-    {
-        updated.push_attribute(("kommentar", k));
-    }
-
-    Ok(updated)
-}
-
-fn write_missing_abteilung(
+fn write_raw_node(
     writer: &mut Writer<Cursor<Vec<u8>>>,
-    target: &EntryTarget<'_>,
-    delta_seconds: i64,
+    events: Vec<Event<'static>>,
 ) -> anyhow::Result<()> {
-    let mut abt = BytesStart::new("abteilung");
-    abt.push_attribute(("name", target.abteilung));
-    writer.write_event(Event::Start(abt))?;
-    write_missing_konto(writer, target, delta_seconds)?;
-    writer.write_event(Event::End(BytesEnd::new("abteilung")))?;
-    Ok(())
-}
-
-fn write_missing_konto(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    target: &EntryTarget<'_>,
-    delta_seconds: i64,
-) -> anyhow::Result<()> {
-    let mut konto = BytesStart::new("konto");
-    konto.push_attribute(("name", target.konto));
-    writer.write_event(Event::Start(konto))?;
-    write_missing_unterkonto(writer, target, delta_seconds)?;
-    writer.write_event(Event::End(BytesEnd::new("konto")))?;
-    Ok(())
-}
-
-fn write_missing_unterkonto(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    target: &EntryTarget<'_>,
-    delta_seconds: i64,
-) -> anyhow::Result<()> {
-    let mut unter = BytesStart::new("unterkonto");
-    unter.push_attribute(("name", target.unterkonto));
-    unter.push_attribute(("persoenlich", if target.persoenlich { "yes" } else { "no" }));
-    writer.write_event(Event::Start(unter))?;
-    write_eintrag(writer, target, delta_seconds)?;
-    writer.write_event(Event::End(BytesEnd::new("unterkonto")))?;
-    Ok(())
-}
-
-fn write_eintrag(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    target: &EntryTarget<'_>,
-    delta_seconds: i64,
-) -> anyhow::Result<()> {
-    let secs = delta_seconds.to_string();
-    let mut eintrag = BytesStart::new("eintrag");
-    eintrag.push_attribute(("abzurechnende_sekunden", secs.as_str()));
-    if let Some(k) = target.kommentar
-        && !k.is_empty()
-    {
-        eintrag.push_attribute(("kommentar", k));
+    writer.write_event(Event::Text(BytesText::new(" ")))?;
+    for ev in events {
+        writer.write_event(ev)?;
     }
-    let nummer_str = target.nummer.unwrap_or(0).to_string();
-    eintrag.push_attribute(("nummer", nummer_str.as_str()));
-    eintrag.push_attribute(("persoenlich", if target.persoenlich { "yes" } else { "no" }));
-    eintrag.push_attribute(("sekunden", secs.as_str()));
-    writer.write_event(Event::Empty(eintrag))?;
+    writer.write_event(Event::Text(BytesText::new("\n")))?;
     Ok(())
 }
 
@@ -784,52 +852,69 @@ mod tests {
     }
 
     #[test]
-    fn updates_existing_entry_and_preserves_other_elements() {
+    fn updates_entry_adds_bender_comment_and_strips_personal_placeholders() {
         let target = EntryTarget {
             abteilung: "Planet Express",
             konto: "robot-bending",
             unterkonto: "Girder_Bending_3026",
             nummer: None,
             kommentar: Some("ignored since existing comment wins"),
-            persoenlich: true,
         };
 
         let updated = update_xml_add_seconds(SAMPLE_XML, &target, 600, "2026-12-21T10:00:00Z")
             .expect("update should succeed");
         assert!(updated.contains("<!DOCTYPE settings>"));
+        assert!(updated.contains(&format!("<!--{BENDER_XML_COMMENT}-->")));
         assert!(updated.contains("<general>"));
         assert!(updated.contains("<punchclock/>"));
+        assert!(!updated.contains("persoenlich="));
+        assert!(!updated.contains("MomCorp"));
+        assert!(!updated.contains("Central Bureaucracy"));
 
-        let parsed = parse_xml(&updated).expect("updated XML should parse");
+        // Updating a second time must not duplicate the bender comment.
+        let updated_twice = update_xml_add_seconds(&updated, &target, 60, "2026-12-21T10:01:00Z")
+            .expect("second update should succeed");
+        assert_eq!(
+            updated_twice
+                .matches(&format!("<!--{BENDER_XML_COMMENT}-->"))
+                .count(),
+            1
+        );
+
+        let parsed = parse_xml(&updated_twice).expect("updated XML should parse");
         assert_eq!(
             parsed.date.unwrap().to_rfc3339(),
-            "2026-12-21T10:00:00+00:00"
+            "2026-12-21T10:01:00+00:00"
         );
         assert_eq!(parsed.abteilungen.len(), 1);
         assert_eq!(parsed.total_seconds(), 26880 + 660);
         let bending = parsed
             .active_entries()
             .into_iter()
-            .find(|e| e.unterkonto == "Kostensammler_OpenSW_2026")
+            .find(|e| e.unterkonto == "Girder_Bending_3026")
             .unwrap();
-        assert_eq!(open_sw.sekunden, 21600);
-        assert_eq!(open_sw.abzurechnende_sekunden, 21600);
-        assert_eq!(open_sw.kommentar, Some("butido"));
+        assert_eq!(bending.sekunden, 21660);
+        assert_eq!(bending.abzurechnende_sekunden, 21660);
+        assert_eq!(bending.kommentar, Some("bend girders"));
+        assert_eq!(bending.persoenlich, None);
     }
 
     #[test]
-    fn creates_missing_hierarchy_when_updating() {
+    fn creates_missing_hierarchy_without_personal_placeholders() {
         let target = EntryTarget {
             abteilung: "New Dept",
             konto: "New Konto",
             unterkonto: "New Sub",
             nummer: None,
             kommentar: Some("initial work"),
-            persoenlich: false,
         };
 
         let updated = update_xml_add_seconds(SAMPLE_XML, &target, 1200, "2026-12-21T10:00:00Z")
             .expect("update should succeed");
+        assert!(updated.contains(&format!("<!--{BENDER_XML_COMMENT}-->")));
+        assert!(!updated.contains("persoenlich="));
+        assert!(!updated.contains("MomCorp"));
+
         let parsed = parse_xml(&updated).expect("updated XML should parse");
         assert_eq!(parsed.total_seconds(), 26880 + 1200);
         let added = parsed
@@ -842,7 +927,7 @@ mod tests {
         assert_eq!(added.sekunden, 1200);
         assert_eq!(added.abzurechnende_sekunden, 1200);
         assert_eq!(added.kommentar, Some("initial work"));
-        assert_eq!(added.persoenlich, Some(false));
+        assert_eq!(added.persoenlich, None);
     }
 
     #[test]
@@ -865,7 +950,6 @@ mod tests {
             unterkonto: "U",
             nummer: Some(1),
             kommentar: Some("second"),
-            persoenlich: true,
         };
 
         let updated = update_xml_adjust_seconds(xml, &target, -900, "2026-12-21T10:00:00Z")
