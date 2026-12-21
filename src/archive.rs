@@ -13,7 +13,7 @@
 use chrono::{Datelike, NaiveDate};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::xml::{self, SctimeFile};
 
@@ -46,14 +46,71 @@ impl Year {
         }
     }
 
+    pub fn year_number(&self) -> Option<i32> {
+        self.year_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.parse::<i32>().ok())
+    }
+
     pub fn load_months(&mut self) -> io::Result<()> {
-        for m in 1..=12 {
-            self.load_month(m)?;
+        for slot in &mut self.months {
+            if slot.is_none() {
+                *slot = Some(Month::new());
+            }
         }
+
+        for entry in fs::read_dir(&self.year_path)? {
+            let entry = entry?;
+            let path = entry.path();
+
+            if path.extension().and_then(|ext| ext.to_str()) != Some("xml") {
+                continue;
+            }
+
+            if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+                && let Ok(date) = NaiveDate::parse_from_str(file_name, "zeit-%Y-%m-%d.xml")
+            {
+                let month_idx = (date.month() - 1) as usize;
+                let day_idx = (date.day() - 1) as usize;
+                if let Some(month_data) = self.months[month_idx].as_mut()
+                    && day_idx < 31
+                {
+                    month_data.days[day_idx] = Some(path);
+                }
+            }
+        }
+
         Ok(())
     }
 
+    /// Iterate over all loaded `(date, path)` entries in chronological order.
+    pub fn iter_days(&self) -> Vec<(NaiveDate, PathBuf)> {
+        let Some(year_num) = self.year_number() else {
+            return Vec::new();
+        };
+
+        let mut days = Vec::new();
+        for (month_idx, month_opt) in self.months.iter().enumerate() {
+            let Some(month) = month_opt else {
+                continue;
+            };
+            let month_num = (month_idx + 1) as u32;
+            for (day_idx, path_opt) in month.days.iter().enumerate() {
+                let Some(path) = path_opt else {
+                    continue;
+                };
+                let day_num = (day_idx + 1) as u32;
+                if let Some(date) = NaiveDate::from_ymd_opt(year_num, month_num, day_num) {
+                    days.push((date, path.clone()));
+                }
+            }
+        }
+        days
+    }
+
     /// Lazy load and parse a specific day's XML file (month: 1..=12, day: 1..=31).
+    #[allow(dead_code)]
     pub fn parse_day(&self, month_num: u32, day_num: u32) -> anyhow::Result<Option<SctimeFile>> {
         if !(1..=12).contains(&month_num) || !(1..=31).contains(&day_num) {
             anyhow::bail!("Date out of range: month={month_num}, day={day_num}");
@@ -69,7 +126,20 @@ impl Year {
         xml::parse_file(path).map(Some)
     }
 
+    /// Return the path for a loaded day, if present.
+    #[allow(dead_code)]
+    pub fn day_path(&self, month_num: u32, day_num: u32) -> Option<&Path> {
+        if !(1..=12).contains(&month_num) || !(1..=31).contains(&day_num) {
+            return None;
+        }
+        self.months[(month_num - 1) as usize]
+            .as_ref()?
+            .days[(day_num - 1) as usize]
+            .as_deref()
+    }
+
     /// Lazy load a specific month (1-indexed: 1 = Jan, 12 = Dec)
+    #[allow(dead_code)]
     pub fn load_month(&mut self, month_num: u32) -> io::Result<()> {
         if !(1..=12).contains(&month_num) {
             return Err(io::Error::new(
