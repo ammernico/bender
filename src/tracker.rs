@@ -95,6 +95,7 @@ impl Tracker {
             abteilung: &session.account.abteilung,
             konto: &session.account.konto,
             unterkonto: &session.account.unterkonto,
+            nummer: None,
             kommentar: session.account.kommentar.as_deref(),
             persoenlich: session.account.persoenlich,
         };

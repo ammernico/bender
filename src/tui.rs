@@ -8,12 +8,14 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::Config;
 use crate::tracker::{FlushReport, Tracker};
-use crate::xml::{self, SctimeFile};
+use crate::xml::{self, EntryTarget, SctimeFile};
+
+const QUICK_NUDGE_SECONDS: i64 = 15 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -29,6 +31,19 @@ enum Focus {
     Accounts,
 }
 
+struct EditPrompt {
+    date: NaiveDate,
+    path: PathBuf,
+    abteilung: String,
+    konto: String,
+    unterkonto: String,
+    nummer: u32,
+    kommentar: Option<String>,
+    persoenlich: bool,
+    input: String,
+    error: Option<String>,
+}
+
 pub struct App {
     days: Vec<(NaiveDate, PathBuf)>,
     cache: HashMap<NaiveDate, Result<SctimeFile, String>>,
@@ -41,6 +56,7 @@ pub struct App {
     days_state: TableState,
     entries_state: TableState,
     accounts_state: TableState,
+    edit_prompt: Option<EditPrompt>,
     status_message: Option<(String, bool)>,
     should_quit: bool,
 }
@@ -75,6 +91,7 @@ impl App {
             days_state: TableState::default(),
             entries_state: TableState::default(),
             accounts_state,
+            edit_prompt: None,
             status_message: None,
             should_quit: false,
         };
@@ -108,6 +125,11 @@ impl App {
             return;
         }
 
+        if self.edit_prompt.is_some() {
+            self.handle_edit_prompt_key(key);
+            return;
+        }
+
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
             KeyCode::Char('1') => self.set_mode(ViewMode::Year),
@@ -117,6 +139,13 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right => self.next_period(),
             KeyCode::Char('a') => self.focus = Focus::Accounts,
             KeyCode::Char('s') => self.stop_tracking(),
+            KeyCode::Char('e') => self.open_edit_prompt(),
+            KeyCode::Char('+') | KeyCode::Char('=') if self.focus == Focus::Entries => {
+                self.nudge_selected_entry(QUICK_NUDGE_SECONDS);
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') if self.focus == Focus::Entries => {
+                self.nudge_selected_entry(-QUICK_NUDGE_SECONDS);
+            }
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     Focus::Days => Focus::Entries,
@@ -141,6 +170,135 @@ impl App {
             },
             KeyCode::Char('r') => self.parse_selected(true),
             _ => {}
+        }
+    }
+
+    fn handle_edit_prompt_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.edit_prompt = None;
+            }
+            KeyCode::Enter => {
+                self.submit_edit_prompt();
+            }
+            KeyCode::Backspace => {
+                if let Some(prompt) = &mut self.edit_prompt {
+                    prompt.input.pop();
+                    prompt.error = None;
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(prompt) = &mut self.edit_prompt {
+                    prompt.input.push(c);
+                    prompt.error = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn selected_entry_prompt(&self) -> Option<EditPrompt> {
+        let (date, path) = self.selected_day().map(|(d, p)| (d, p.clone()))?;
+        let row_idx = self.entries_state.selected()?;
+        let Some(Ok(file)) = self.cache.get(&date) else {
+            return None;
+        };
+        let active = file.active_entries();
+        let entry = active.get(row_idx)?;
+        Some(EditPrompt {
+            date,
+            path,
+            abteilung: entry.abteilung.to_string(),
+            konto: entry.konto.to_string(),
+            unterkonto: entry.unterkonto.to_string(),
+            nummer: entry.nummer,
+            kommentar: entry.kommentar.map(str::to_string),
+            persoenlich: entry.persoenlich.unwrap_or(true),
+            input: String::new(),
+            error: None,
+        })
+    }
+
+    fn open_edit_prompt(&mut self) {
+        let Some(prompt) = self.selected_entry_prompt() else {
+            self.status_message = Some((
+                "Select a parsed day with an entry to edit".to_string(),
+                false,
+            ));
+            return;
+        };
+        self.focus = Focus::Entries;
+        self.edit_prompt = Some(prompt);
+    }
+
+    fn submit_edit_prompt(&mut self) {
+        let Some(prompt) = &self.edit_prompt else {
+            return;
+        };
+        let delta = match parse_duration_delta(&prompt.input) {
+            Ok(secs) => secs,
+            Err(msg) => {
+                if let Some(p) = &mut self.edit_prompt {
+                    p.error = Some(msg);
+                }
+                return;
+            }
+        };
+        let target = prompt_to_owned_data(prompt);
+        self.edit_prompt = None;
+        self.apply_entry_delta(target, delta);
+    }
+
+    fn nudge_selected_entry(&mut self, delta_seconds: i64) {
+        let Some(prompt) = self.selected_entry_prompt() else {
+            return;
+        };
+        let target = prompt_to_owned_data(&prompt);
+        self.apply_entry_delta(target, delta_seconds);
+    }
+
+    fn apply_entry_delta(&mut self, data: EditPrompt, delta_seconds: i64) {
+        let target = EntryTarget {
+            abteilung: &data.abteilung,
+            konto: &data.konto,
+            unterkonto: &data.unterkonto,
+            nummer: Some(data.nummer),
+            kommentar: data.kommentar.as_deref(),
+            persoenlich: data.persoenlich,
+        };
+        match xml::adjust_entry_seconds(&data.path, &target, delta_seconds, Utc::now()) {
+            Ok(()) => {
+                let prev_row = self.entries_state.selected().unwrap_or(0);
+                let parsed = xml::parse_file(&data.path).map_err(|e| format!("{e:#}"));
+                let new_len = match &parsed {
+                    Ok(file) => file.active_entries().len(),
+                    Err(_) => 0,
+                };
+                self.cache.insert(data.date, parsed);
+                self.entries_state.select(if new_len == 0 {
+                    None
+                } else {
+                    Some(prev_row.min(new_len - 1))
+                });
+
+                let sign = if delta_seconds >= 0 { "+" } else { "" };
+                let file_name = data
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("XML");
+                self.status_message = Some((
+                    format!(
+                        "Updated '{}' ({sign}{}) in {file_name}",
+                        data.unterkonto,
+                        format_duration(delta_seconds),
+                    ),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.status_message = Some((format!("Failed to edit XML: {err:#}"), true));
+            }
         }
     }
 
@@ -433,6 +591,65 @@ impl App {
         self.draw_detail_pane(frame, detail_area);
         self.draw_accounts_table(frame, accounts_area);
         self.draw_footer(frame, footer_area);
+        if self.edit_prompt.is_some() {
+            self.draw_edit_prompt(frame);
+        }
+    }
+
+    fn draw_edit_prompt(&self, frame: &mut Frame) {
+        let Some(prompt) = &self.edit_prompt else {
+            return;
+        };
+
+        let area = frame.area();
+        let width = area.width.min(60);
+        let height = area.height.min(if prompt.error.is_some() { 8 } else { 7 });
+        let popup = Rect {
+            x: area.x + (area.width.saturating_sub(width)) / 2,
+            y: area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        };
+
+        frame.render_widget(Clear, popup);
+
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("Entry: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{} / {} / {}", prompt.abteilung, prompt.konto, prompt.unterkonto),
+                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Delta: ", Style::default().fg(Color::Yellow)),
+                Span::raw(&prompt.input),
+                Span::styled("_", Style::default().fg(Color::Yellow)),
+            ]),
+            Line::from(Span::styled(
+                "Examples: +15m, -30m, +1h 20m, -1:00, +45s, 15 (min)",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(vec![
+                Span::styled("Enter", Style::default().fg(Color::Green)),
+                Span::raw(": Apply   "),
+                Span::styled("Esc", Style::default().fg(Color::Yellow)),
+                Span::raw(": Cancel"),
+            ]),
+        ];
+
+        if let Some(err) = &prompt.error {
+            lines.push(Line::from(Span::styled(
+                err.clone(),
+                Style::default().fg(Color::Red),
+            )));
+        }
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow))
+            .title(format!(" Edit Time — {} ", prompt.date.format("%Y-%m-%d")));
+        frame.render_widget(Paragraph::new(lines).block(block), popup);
     }
 
     fn draw_tracker_bar(&self, frame: &mut Frame, area: Rect) {
@@ -845,6 +1062,8 @@ impl App {
             Span::raw(": Move  "),
             Span::styled("Enter", Style::default().fg(Color::Yellow)),
             Span::raw(": Parse/Switch  "),
+            Span::styled("e/+/-", Style::default().fg(Color::Yellow)),
+            Span::raw(": Edit  "),
             Span::styled("a", Style::default().fg(Color::Yellow)),
             Span::raw(": Accounts  "),
             Span::styled("s", Style::default().fg(Color::Yellow)),
@@ -913,6 +1132,112 @@ pub fn format_hms(seconds: i64) -> String {
     let minutes = (abs % 3600) / 60;
     let secs = abs % 60;
     format!("{sign}{hours:02}:{minutes:02}:{secs:02}")
+}
+
+fn prompt_to_owned_data(prompt: &EditPrompt) -> EditPrompt {
+    EditPrompt {
+        date: prompt.date,
+        path: prompt.path.clone(),
+        abteilung: prompt.abteilung.clone(),
+        konto: prompt.konto.clone(),
+        unterkonto: prompt.unterkonto.clone(),
+        nummer: prompt.nummer,
+        kommentar: prompt.kommentar.clone(),
+        persoenlich: prompt.persoenlich,
+        input: prompt.input.clone(),
+        error: None,
+    }
+}
+
+/// Parse a signed duration delta such as `+15m`, `-30m`, `+1h 20m`, `-1:00`,
+/// `+45s`, or a plain integer number of minutes (`15`, `-10`).
+pub fn parse_duration_delta(input: &str) -> Result<i64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a duration like +15m or -30m".to_string());
+    }
+
+    let (sign, rest) = if let Some(s) = trimmed.strip_prefix('+') {
+        (1i64, s.trim())
+    } else if let Some(s) = trimmed.strip_prefix('-') {
+        (-1i64, s.trim())
+    } else {
+        (1i64, trimmed)
+    };
+
+    if rest.is_empty() {
+        return Err("Missing duration value".to_string());
+    }
+
+    // Handle H:MM or H:MM:SS
+    if rest.contains(':') {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 2 && parts.len() != 3 {
+            return Err("Invalid clock format (use H:MM or H:MM:SS)".to_string());
+        }
+        let nums: Vec<i64> = parts
+            .iter()
+            .map(|p| p.parse::<i64>().map_err(|_| format!("Invalid number '{p}'")))
+            .collect::<Result<_, _>>()?;
+        let total = match nums.as_slice() {
+            [h, m] => h * 3600 + m * 60,
+            [h, m, s] => h * 3600 + m * 60 + s,
+            _ => unreachable!(),
+        };
+        if total == 0 {
+            return Err("Duration must not be zero".to_string());
+        }
+        return Ok(sign * total);
+    }
+
+    // Handle plain number as minutes
+    if rest.chars().all(|c| c.is_ascii_digit()) {
+        let mins = rest
+            .parse::<i64>()
+            .map_err(|_| format!("Invalid number '{rest}'"))?;
+        if mins == 0 {
+            return Err("Duration must not be zero".to_string());
+        }
+        return Ok(sign * mins * 60);
+    }
+
+    // Handle unit tokens like `1h 20m`, `1h20m`, `30m`, `45s`
+    let mut total = 0i64;
+    let mut num_buf = String::new();
+    let mut saw_unit = false;
+
+    for ch in rest.chars() {
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+            continue;
+        }
+        if num_buf.is_empty() {
+            return Err(format!("Unexpected character '{ch}'"));
+        }
+        let val = num_buf
+            .parse::<i64>()
+            .map_err(|_| format!("Invalid number '{num_buf}'"))?;
+        num_buf.clear();
+        let mult = match ch.to_ascii_lowercase() {
+            'h' => 3600,
+            'm' => 60,
+            's' => 1,
+            _ => return Err(format!("Unknown unit '{ch}' (use h, m, or s)")),
+        };
+        total += val * mult;
+        saw_unit = true;
+    }
+
+    if !num_buf.is_empty() {
+        return Err("Missing unit after number (use h, m, or s)".to_string());
+    }
+    if !saw_unit || total == 0 {
+        return Err("Duration must not be zero".to_string());
+    }
+    Ok(sign * total)
 }
 
 #[cfg(test)]
@@ -1027,5 +1352,88 @@ mod tests {
 
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn parses_duration_deltas() {
+        assert_eq!(parse_duration_delta("+15m").unwrap(), 900);
+        assert_eq!(parse_duration_delta("-30m").unwrap(), -1800);
+        assert_eq!(parse_duration_delta("15").unwrap(), 900);
+        assert_eq!(parse_duration_delta("-10").unwrap(), -600);
+        assert_eq!(parse_duration_delta("+1h 20m").unwrap(), 4800);
+        assert_eq!(parse_duration_delta("+1h20m").unwrap(), 4800);
+        assert_eq!(parse_duration_delta("-1:15").unwrap(), -4500);
+        assert_eq!(parse_duration_delta("+0:05:30").unwrap(), 330);
+        assert_eq!(parse_duration_delta("+45s").unwrap(), 45);
+        assert!(parse_duration_delta("").is_err());
+        assert!(parse_duration_delta("0m").is_err());
+        assert!(parse_duration_delta("abc").is_err());
+    }
+
+    #[test]
+    fn edits_selected_entry_and_refreshes_cache() {
+        let dir = std::env::temp_dir().join("bender_tui_edit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("zeit-2026-11-18.xml");
+        std::fs::write(
+            &file,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<sctime>
+ <abteilung name="A">
+  <konto name="K">
+   <unterkonto name="U">
+    <eintrag nummer="0" sekunden="3600" abzurechnende_sekunden="3600" kommentar="work"/>
+   </unterkonto>
+  </konto>
+ </abteilung>
+</sctime>"#,
+        )
+        .unwrap();
+
+        let date = NaiveDate::from_ymd_opt(2026, 11, 18).unwrap();
+        let mut app = test_app(vec![(date, file.clone())]);
+        app.parse_selected(false);
+
+        app.nudge_selected_entry(900);
+        let parsed = xml::parse_file(&file).unwrap();
+        assert_eq!(parsed.total_seconds(), 4500);
+        assert_eq!(app.cache.get(&date).unwrap().as_ref().unwrap().total_seconds(), 4500);
+
+        app.open_edit_prompt();
+        assert!(app.edit_prompt.is_some());
+        if let Some(p) = &mut app.edit_prompt {
+            p.input = "-1h".to_string();
+        }
+        app.submit_edit_prompt();
+        assert!(app.edit_prompt.is_none());
+        let parsed2 = xml::parse_file(&file).unwrap();
+        assert_eq!(parsed2.total_seconds(), 900);
+        assert_eq!(app.cache.get(&date).unwrap().as_ref().unwrap().total_seconds(), 900);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_edit_prompt_without_panicking() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = test_app(sample_days());
+        app.edit_prompt = Some(EditPrompt {
+            date: NaiveDate::from_ymd_opt(2026, 11, 18).unwrap(),
+            path: PathBuf::from("/tmp/zeit-2026-11-18.xml"),
+            abteilung: "CAT Services".to_string(),
+            konto: "CAT_Ride".to_string(),
+            unterkonto: "Auswertung_2026".to_string(),
+            nummer: 0,
+            kommentar: Some("work".to_string()),
+            persoenlich: true,
+            input: "+15m".to_string(),
+            error: Some("sample error".to_string()),
+        });
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
     }
 }

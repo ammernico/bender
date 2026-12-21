@@ -14,6 +14,7 @@ pub struct EntryTarget<'a> {
     pub abteilung: &'a str,
     pub konto: &'a str,
     pub unterkonto: &'a str,
+    pub nummer: Option<u32>,
     pub kommentar: Option<&'a str>,
     pub persoenlich: bool,
 }
@@ -169,6 +170,27 @@ pub fn add_entry_seconds(
     delta_seconds: i64,
     saved_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    write_entry_seconds_impl(path, target, delta_seconds, saved_at, false)
+}
+
+/// Add or subtract `delta_seconds` on an existing target entry in `path`.
+/// When subtracting, `sekunden` and `abzurechnende_sekunden` are clamped at `0`.
+pub fn adjust_entry_seconds(
+    path: &Path,
+    target: &EntryTarget<'_>,
+    delta_seconds: i64,
+    saved_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    write_entry_seconds_impl(path, target, delta_seconds, saved_at, true)
+}
+
+fn write_entry_seconds_impl(
+    path: &Path,
+    target: &EntryTarget<'_>,
+    delta_seconds: i64,
+    saved_at: DateTime<Utc>,
+    clamp_zero: bool,
+) -> anyhow::Result<()> {
     let saved_at_str = saved_at.to_rfc3339_opts(SecondsFormat::Secs, true);
     let existing = if path.exists() {
         fs::read_to_string(path)
@@ -179,7 +201,7 @@ pub fn add_entry_seconds(
         )
     };
 
-    let updated = update_xml_add_seconds(&existing, target, delta_seconds, &saved_at_str)
+    let updated = update_xml_seconds_impl(&existing, target, delta_seconds, &saved_at_str, clamp_zero)
         .with_context(|| format!("failed to update XML file '{}'", path.display()))?;
 
     if let Some(parent) = path.parent()
@@ -203,13 +225,36 @@ pub fn add_entry_seconds(
     Ok(())
 }
 
-/// Pure XML rewrite that adds `delta_seconds` to `target`'s first `<eintrag>`,
+/// Pure XML rewrite that adds `delta_seconds` to `target`'s matching `<eintrag>`,
 /// creating any missing hierarchy elements while leaving everything else intact.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn update_xml_add_seconds(
     xml: &str,
     target: &EntryTarget<'_>,
     delta_seconds: i64,
     saved_at_rfc3339: &str,
+) -> anyhow::Result<String> {
+    update_xml_seconds_impl(xml, target, delta_seconds, saved_at_rfc3339, false)
+}
+
+/// Pure XML rewrite that adds/subtracts `delta_seconds`, clamping at `0` when
+/// subtracting so entries do not accidentally turn negative during edits.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn update_xml_adjust_seconds(
+    xml: &str,
+    target: &EntryTarget<'_>,
+    delta_seconds: i64,
+    saved_at_rfc3339: &str,
+) -> anyhow::Result<String> {
+    update_xml_seconds_impl(xml, target, delta_seconds, saved_at_rfc3339, true)
+}
+
+fn update_xml_seconds_impl(
+    xml: &str,
+    target: &EntryTarget<'_>,
+    delta_seconds: i64,
+    saved_at_rfc3339: &str,
+    clamp_zero: bool,
 ) -> anyhow::Result<String> {
     let mut reader = Reader::from_str(xml);
     let mut writer = Writer::new(Cursor::new(Vec::new()));
@@ -265,8 +310,11 @@ pub fn update_xml_add_seconds(
                     writer.write_event(Event::Start(e.into_owned()))?;
                 }
                 "eintrag" => {
-                    if !updated_eintrag && is_target_unterkonto(&cur_abt, &cur_konto, &cur_unter, target) {
-                        let updated = with_added_seconds(&e, target, delta_seconds)?;
+                    if !updated_eintrag
+                        && is_target_unterkonto(&cur_abt, &cur_konto, &cur_unter, target)
+                        && matches_entry_nummer(&e, target)?
+                    {
+                        let updated = with_added_seconds(&e, target, delta_seconds, clamp_zero)?;
                         updated_eintrag = true;
                         writer.write_event(Event::Start(updated))?;
                     } else {
@@ -339,8 +387,11 @@ pub fn update_xml_add_seconds(
                     }
                 }
                 "eintrag" => {
-                    if !updated_eintrag && is_target_unterkonto(&cur_abt, &cur_konto, &cur_unter, target) {
-                        let updated = with_added_seconds(&e, target, delta_seconds)?;
+                    if !updated_eintrag
+                        && is_target_unterkonto(&cur_abt, &cur_konto, &cur_unter, target)
+                        && matches_entry_nummer(&e, target)?
+                    {
+                        let updated = with_added_seconds(&e, target, delta_seconds, clamp_zero)?;
                         updated_eintrag = true;
                         writer.write_event(Event::Empty(updated))?;
                     } else {
@@ -453,10 +504,21 @@ fn with_updated_attr(
     Ok(updated)
 }
 
+fn matches_entry_nummer(e: &BytesStart<'_>, target: &EntryTarget<'_>) -> anyhow::Result<bool> {
+    let Some(expected) = target.nummer else {
+        return Ok(true);
+    };
+    let actual = get_attr_string(e, "nummer")?
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Ok(actual == expected)
+}
+
 fn with_added_seconds(
     e: &BytesStart<'_>,
     target: &EntryTarget<'_>,
     delta_seconds: i64,
+    clamp_zero: bool,
 ) -> anyhow::Result<BytesStart<'static>> {
     let existing_sek = get_attr_string(e, "sekunden")?
         .and_then(|s| s.parse::<i64>().ok())
@@ -466,8 +528,15 @@ fn with_added_seconds(
         .unwrap_or(0);
     let existing_kommentar = get_attr_string(e, "kommentar")?;
 
-    let new_sek = (existing_sek + delta_seconds).to_string();
-    let new_abz = (existing_abz + delta_seconds).to_string();
+    let apply = |existing: i64| {
+        if clamp_zero && delta_seconds < 0 {
+            (existing + delta_seconds).max(0)
+        } else {
+            existing + delta_seconds
+        }
+    };
+    let new_sek = apply(existing_sek).to_string();
+    let new_abz = apply(existing_abz).to_string();
 
     let mut updated = BytesStart::new("eintrag");
     let mut has_sek = false;
@@ -570,7 +639,8 @@ fn write_eintrag(
     {
         eintrag.push_attribute(("kommentar", k));
     }
-    eintrag.push_attribute(("nummer", "0"));
+    let nummer_str = target.nummer.unwrap_or(0).to_string();
+    eintrag.push_attribute(("nummer", nummer_str.as_str()));
     eintrag.push_attribute(("persoenlich", if target.persoenlich { "yes" } else { "no" }));
     eintrag.push_attribute(("sekunden", secs.as_str()));
     writer.write_event(Event::Empty(eintrag))?;
@@ -716,9 +786,10 @@ mod tests {
     #[test]
     fn updates_existing_entry_and_preserves_other_elements() {
         let target = EntryTarget {
-            abteilung: "CAT Services",
-            konto: "opensoftware",
-            unterkonto: "Kostensammler_OpenSW_2026",
+            abteilung: "Planet Express",
+            konto: "robot-bending",
+            unterkonto: "Girder_Bending_3026",
+            nummer: None,
             kommentar: Some("ignored since existing comment wins"),
             persoenlich: true,
         };
@@ -752,6 +823,7 @@ mod tests {
             abteilung: "New Dept",
             konto: "New Konto",
             unterkonto: "New Sub",
+            nummer: None,
             kommentar: Some("initial work"),
             persoenlich: false,
         };
@@ -771,5 +843,39 @@ mod tests {
         assert_eq!(added.abzurechnende_sekunden, 1200);
         assert_eq!(added.kommentar, Some("initial work"));
         assert_eq!(added.persoenlich, Some(false));
+    }
+
+    #[test]
+    fn adjusts_specific_entry_by_nummer_and_clamps_at_zero() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sctime>
+ <abteilung name="A">
+  <konto name="K">
+   <unterkonto name="U">
+    <eintrag nummer="0" sekunden="3600" abzurechnende_sekunden="3600" kommentar="first"/>
+    <eintrag nummer="1" sekunden="600" abzurechnende_sekunden="300" kommentar="second"/>
+   </unterkonto>
+  </konto>
+ </abteilung>
+</sctime>"#;
+
+        let target = EntryTarget {
+            abteilung: "A",
+            konto: "K",
+            unterkonto: "U",
+            nummer: Some(1),
+            kommentar: Some("second"),
+            persoenlich: true,
+        };
+
+        let updated = update_xml_adjust_seconds(xml, &target, -900, "2026-12-21T10:00:00Z")
+            .expect("adjust should succeed");
+        let parsed = parse_xml(&updated).expect("updated XML should parse");
+        let entries = parsed.active_entries();
+        assert_eq!(entries[0].sekunden, 3600);
+        assert_eq!(entries[0].abzurechnende_sekunden, 3600);
+        assert_eq!(entries[1].sekunden, 0);
+        assert_eq!(entries[1].abzurechnende_sekunden, 0);
+        assert_eq!(entries[1].kommentar, Some("second"));
     }
 }
