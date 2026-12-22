@@ -249,9 +249,15 @@ fn write_entry_update_impl(
         fs::read_to_string(path)
             .with_context(|| format!("failed to read XML file '{}'", path.display()))?
     } else if matches!(update, EntryUpdate::SetComment { .. }) {
-        anyhow::bail!("cannot edit comment: XML file '{}' does not exist", path.display());
+        anyhow::bail!(
+            "cannot edit comment: XML file '{}' does not exist",
+            path.display()
+        );
     } else if matches!(update, EntryUpdate::Delete) {
-        anyhow::bail!("cannot delete entry: XML file '{}' does not exist", path.display());
+        anyhow::bail!(
+            "cannot delete entry: XML file '{}' does not exist",
+            path.display()
+        );
     } else {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE settings>\n<!--{BENDER_XML_COMMENT}-->\n<sctime date=\"{saved_at_str}\">\n <general>\n  <aktives_konto abteilung=\"\" index=\"0\" konto=\"\" unterkonto=\"\"/>\n </general>\n <punchclock/>\n</sctime>\n"
@@ -629,10 +635,8 @@ fn update_xml_impl(
                 "sctime" => break,
                 _ => {}
             },
-            Event::Comment(c) => {
-                if c.as_ref().contains("bender") {
-                    has_bender_comment = true;
-                }
+            Event::Comment(c) if c.as_ref().contains("bender") => {
+                has_bender_comment = true;
             }
             _ => {}
         }
@@ -757,8 +761,10 @@ fn update_xml_impl(
             };
 
             let eintrag = if let Some(expected_nummer) = target.nummer {
-                if let Some(existing) =
-                    unter.eintraege.iter_mut().find(|e| e.nummer() == expected_nummer)
+                if let Some(existing) = unter
+                    .eintraege
+                    .iter_mut()
+                    .find(|e| e.nummer() == expected_nummer)
                 {
                     existing
                 } else {

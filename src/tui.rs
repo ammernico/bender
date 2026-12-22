@@ -8,7 +8,9 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap,
+};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::{Config, CsvAccountRecord};
@@ -67,7 +69,7 @@ enum AddEntryStep {
         selected: usize,
     },
     EnterDetails {
-        record: CsvAccountRecord,
+        record: Box<CsvAccountRecord>,
         duration: String,
         comment: String,
         editing_comment: bool,
@@ -415,7 +417,7 @@ impl App {
                             ));
                         } else if let Some(p) = &mut self.add_prompt {
                             p.step = AddEntryStep::EnterDetails {
-                                record,
+                                record: Box::new(record),
                                 duration: String::new(),
                                 comment: String::new(),
                                 editing_comment: false,
@@ -624,10 +626,7 @@ impl App {
                 self.entries_state.select(new_len.checked_sub(1));
                 self.focus = Focus::Entries;
 
-                let file_name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("XML");
+                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("XML");
                 self.status_message = Some((
                     format!(
                         "Added '{}' (+{}) to {file_name}",
@@ -680,10 +679,7 @@ impl App {
             return;
         };
         let Some(row_idx) = self.entries_state.selected() else {
-            self.status_message = Some((
-                "Select an entry to delete".to_string(),
-                false,
-            ));
+            self.status_message = Some(("Select an entry to delete".to_string(), false));
             return;
         };
         let Some(Ok(file)) = self.cache.get(&date) else {
@@ -695,10 +691,7 @@ impl App {
         };
         let active = file.active_entries();
         let Some(entry) = active.get(row_idx) else {
-            self.status_message = Some((
-                "Select an entry to delete".to_string(),
-                false,
-            ));
+            self.status_message = Some(("Select an entry to delete".to_string(), false));
             return;
         };
         self.focus = Focus::Entries;
@@ -939,7 +932,8 @@ impl App {
                         false,
                     ));
                 } else {
-                    self.status_message = Some(("Stopped tracking (<1s, nothing written)".to_string(), false));
+                    self.status_message =
+                        Some(("Stopped tracking (<1s, nothing written)".to_string(), false));
                 }
             }
             Err(err) => {
@@ -970,7 +964,8 @@ impl App {
 
     fn open_account_comment_prompt(&mut self) {
         let Some(idx) = self.accounts_state.selected() else {
-            self.status_message = Some(("Select an account to edit its comment".to_string(), false));
+            self.status_message =
+                Some(("Select an account to edit its comment".to_string(), false));
             return;
         };
         let Some(acc) = self.config.accounts.get(idx) else {
@@ -1135,8 +1130,9 @@ impl App {
 
     fn prev_period(&mut self) {
         self.anchor = match self.mode {
-            ViewMode::Year => NaiveDate::from_ymd_opt(self.anchor.year() - 1, 1, 1)
-                .unwrap_or(self.anchor),
+            ViewMode::Year => {
+                NaiveDate::from_ymd_opt(self.anchor.year() - 1, 1, 1).unwrap_or(self.anchor)
+            }
             ViewMode::Month => shift_month(self.anchor, -1),
             ViewMode::Week => self.anchor - Duration::days(7),
         };
@@ -1146,8 +1142,9 @@ impl App {
 
     fn next_period(&mut self) {
         self.anchor = match self.mode {
-            ViewMode::Year => NaiveDate::from_ymd_opt(self.anchor.year() + 1, 1, 1)
-                .unwrap_or(self.anchor),
+            ViewMode::Year => {
+                NaiveDate::from_ymd_opt(self.anchor.year() + 1, 1, 1).unwrap_or(self.anchor)
+            }
             ViewMode::Month => shift_month(self.anchor, 1),
             ViewMode::Week => self.anchor + Duration::days(7),
         };
@@ -1157,11 +1154,8 @@ impl App {
 
     fn select_first_day_in_period(&mut self) {
         let visible = self.visible_indices();
-        self.days_state.select(if visible.is_empty() {
-            None
-        } else {
-            Some(0)
-        });
+        self.days_state
+            .select(if visible.is_empty() { None } else { Some(0) });
         self.reset_entries_selection();
     }
 
@@ -1188,7 +1182,8 @@ impl App {
 
     fn reset_entries_selection(&mut self) {
         let count = self.selected_active_entry_count();
-        self.entries_state.select(if count > 0 { Some(0) } else { None });
+        self.entries_state
+            .select(if count > 0 { Some(0) } else { None });
     }
 
     fn selected_active_entry_count(&self) -> usize {
@@ -1270,7 +1265,11 @@ impl App {
     fn period_label(&self) -> String {
         match self.mode {
             ViewMode::Year => format!("{}", self.anchor.year()),
-            ViewMode::Month => format!("{} ({})", self.anchor.format("%Y-%m"), month_name(self.anchor.month())),
+            ViewMode::Month => format!(
+                "{} ({})",
+                self.anchor.format("%Y-%m"),
+                month_name(self.anchor.month())
+            ),
             ViewMode::Week => {
                 let week: IsoWeek = self.anchor.iso_week();
                 let start = NaiveDate::from_isoywd_opt(week.year(), week.week(), Weekday::Mon);
@@ -1290,16 +1289,22 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        let [header_area, tracker_area, days_area, detail_area, accounts_area, footer_area] =
-            Layout::vertical([
-                Constraint::Length(3),
-                Constraint::Length(3),
-                Constraint::Percentage(38),
-                Constraint::Percentage(36),
-                Constraint::Percentage(26),
-                Constraint::Length(1),
-            ])
-            .areas(frame.area());
+        let [
+            header_area,
+            tracker_area,
+            days_area,
+            detail_area,
+            accounts_area,
+            footer_area,
+        ] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Percentage(38),
+            Constraint::Percentage(36),
+            Constraint::Percentage(26),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
 
         self.draw_header(frame, header_area);
         self.draw_tracker_bar(frame, tracker_area);
@@ -1439,13 +1444,18 @@ impl App {
                         list_area,
                     );
                 } else {
-                    let header =
-                        Row::new(vec!["Bereich", "KSt", "Konto", "Unterkonto", "Beschreibung"])
-                            .style(
-                                Style::default()
-                                    .fg(Color::Yellow)
-                                    .add_modifier(Modifier::BOLD),
-                            );
+                    let header = Row::new(vec![
+                        "Bereich",
+                        "KSt",
+                        "Konto",
+                        "Unterkonto",
+                        "Beschreibung",
+                    ])
+                    .style(
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    );
                     let rows: Vec<Row> = matches
                         .iter()
                         .map(|&idx| {
@@ -1511,12 +1521,16 @@ impl App {
                 let dur_cursor = if !editing_comment { "_" } else { "" };
                 let com_cursor = if *editing_comment { "_" } else { "" };
                 let dur_style = if !editing_comment {
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
                 let com_style = if *editing_comment {
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
@@ -1527,9 +1541,14 @@ impl App {
                         Span::styled(
                             format!(
                                 "{} / {} / {} (KSt {})",
-                                record.bereich, record.kontenname, record.unterkonto, record.kostenstelle
+                                record.bereich,
+                                record.kontenname,
+                                record.unterkonto,
+                                record.kostenstelle
                             ),
-                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
                         ),
                     ]),
                     Line::from(vec![
@@ -1579,7 +1598,9 @@ impl App {
 
         let area = frame.area();
         let width = area.width.min(64);
-        let height = area.height.min(if prompt.kommentar.is_some() { 8 } else { 7 });
+        let height = area
+            .height
+            .min(if prompt.kommentar.is_some() { 8 } else { 7 });
         let popup = Rect {
             x: area.x + (area.width.saturating_sub(width)) / 2,
             y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -1629,7 +1650,10 @@ impl App {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Red))
-            .title(format!(" Delete Entry — {} ", prompt.date.format("%Y-%m-%d")));
+            .title(format!(
+                " Delete Entry — {} ",
+                prompt.date.format("%Y-%m-%d")
+            ));
         frame.render_widget(Paragraph::new(lines).block(block), popup);
     }
 
@@ -1671,7 +1695,9 @@ impl App {
                         "{} / {} / {} (#{})",
                         prompt.abteilung, prompt.konto, prompt.unterkonto, prompt.nummer
                     ),
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(vec![
@@ -1737,7 +1763,10 @@ impl App {
                 format_hms(elapsed),
             )));
         } else {
-            spans.push(Span::styled(" ○ Idle", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                " ○ Idle",
+                Style::default().fg(Color::DarkGray),
+            ));
             spans.push(Span::raw(
                 "  |  Press 'a' then Enter on an account to start tracking",
             ));
@@ -1941,12 +1970,14 @@ impl App {
             return;
         }
 
-        let header = Row::new(vec!["Date", "Day", "Status", "Entries", "Total", "Billable", "File"])
-            .style(
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            );
+        let header = Row::new(vec![
+            "Date", "Day", "Status", "Entries", "Total", "Billable", "File",
+        ])
+        .style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
 
         let rows: Vec<Row> = visible
             .iter()
@@ -2040,16 +2071,14 @@ impl App {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("XML file");
-                let msg = Paragraph::new(format!(
-                    "Press Enter to parse {file_name}."
-                ))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(border_style)
-                        .title(format!(" Entries — {} ", date.format("%Y-%m-%d"))),
-                )
-                .style(Style::default().fg(Color::DarkGray));
+                let msg = Paragraph::new(format!("Press Enter to parse {file_name}."))
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(border_style)
+                            .title(format!(" Entries — {} ", date.format("%Y-%m-%d"))),
+                    )
+                    .style(Style::default().fg(Color::DarkGray));
                 frame.render_widget(msg, area);
             }
             Some(Err(err)) => {
@@ -2079,9 +2108,10 @@ impl App {
                     .title(title);
 
                 if active.is_empty() {
-                    let msg = Paragraph::new("Parsed OK — no booked time or comments for this day.")
-                        .block(block)
-                        .style(Style::default().fg(Color::DarkGray));
+                    let msg =
+                        Paragraph::new("Parsed OK — no booked time or comments for this day.")
+                            .block(block)
+                            .style(Style::default().fg(Color::DarkGray));
                     frame.render_widget(msg, area);
                     return;
                 }
@@ -2268,7 +2298,10 @@ pub fn parse_duration_delta(input: &str) -> Result<i64, String> {
         }
         let nums: Vec<i64> = parts
             .iter()
-            .map(|p| p.parse::<i64>().map_err(|_| format!("Invalid number '{p}'")))
+            .map(|p| {
+                p.parse::<i64>()
+                    .map_err(|_| format!("Invalid number '{p}'"))
+            })
             .collect::<Result<_, _>>()?;
         let total = match nums.as_slice() {
             [h, m] => h * 3600 + m * 60,
@@ -2336,7 +2369,12 @@ mod tests {
     use super::*;
 
     fn test_app(days: Vec<(NaiveDate, PathBuf)>) -> App {
-        App::new(days, Config::default(), None, PathBuf::from("/tmp/bender_unused"))
+        App::new(
+            days,
+            Config::default(),
+            None,
+            PathBuf::from("/tmp/bender_unused"),
+        )
     }
 
     fn sample_days() -> Vec<(NaiveDate, PathBuf)> {
@@ -2375,11 +2413,17 @@ mod tests {
         let mut app = test_app(sample_days());
         // Starts in Month mode anchored on the latest date (2026-11-20)
         assert_eq!(app.visible_indices(), vec![2, 3]);
-        assert_eq!(app.selected_day().unwrap().0, NaiveDate::from_ymd_opt(2026, 11, 20).unwrap());
+        assert_eq!(
+            app.selected_day().unwrap().0,
+            NaiveDate::from_ymd_opt(2026, 11, 20).unwrap()
+        );
 
         app.set_mode(ViewMode::Year);
         assert_eq!(app.visible_indices(), vec![1, 2, 3]);
-        assert_eq!(app.selected_day().unwrap().0, NaiveDate::from_ymd_opt(2026, 11, 20).unwrap());
+        assert_eq!(
+            app.selected_day().unwrap().0,
+            NaiveDate::from_ymd_opt(2026, 11, 20).unwrap()
+        );
 
         // Week containing 2025-12-31 also contains 2026-01-02 (ISO week 2026-W01)
         app.anchor = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
@@ -2408,9 +2452,15 @@ mod tests {
     #[test]
     fn shifts_months_across_year_boundary() {
         let dec = NaiveDate::from_ymd_opt(2025, 12, 15).unwrap();
-        assert_eq!(shift_month(dec, 1), NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        assert_eq!(
+            shift_month(dec, 1),
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+        );
         let jan = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
-        assert_eq!(shift_month(jan, -1), NaiveDate::from_ymd_opt(2025, 12, 1).unwrap());
+        assert_eq!(
+            shift_month(jan, -1),
+            NaiveDate::from_ymd_opt(2025, 12, 1).unwrap()
+        );
     }
 
     #[test]
@@ -2489,7 +2539,15 @@ mod tests {
         app.nudge_selected_entry(900);
         let parsed = xml::parse_file(&file).unwrap();
         assert_eq!(parsed.total_seconds(), 4500);
-        assert_eq!(app.cache.get(&date).unwrap().as_ref().unwrap().total_seconds(), 4500);
+        assert_eq!(
+            app.cache
+                .get(&date)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .total_seconds(),
+            4500
+        );
 
         app.open_edit_prompt(EditMode::Time);
         assert!(app.edit_prompt.is_some());
@@ -2500,7 +2558,15 @@ mod tests {
         assert!(app.edit_prompt.is_none());
         let parsed2 = xml::parse_file(&file).unwrap();
         assert_eq!(parsed2.total_seconds(), 900);
-        assert_eq!(app.cache.get(&date).unwrap().as_ref().unwrap().total_seconds(), 900);
+        assert_eq!(
+            app.cache
+                .get(&date)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .total_seconds(),
+            900
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2533,10 +2599,7 @@ mod tests {
         app.entries_state.select(Some(1));
 
         app.open_edit_prompt(EditMode::Comment);
-        assert_eq!(
-            app.edit_prompt.as_ref().unwrap().input,
-            "afternoon"
-        );
+        assert_eq!(app.edit_prompt.as_ref().unwrap().input, "afternoon");
         if let Some(p) = &mut app.edit_prompt {
             p.input = "pair programming".to_string();
         }
@@ -2547,7 +2610,13 @@ mod tests {
         assert_eq!(entries[0].kommentar, Some("morning"));
         assert_eq!(entries[1].kommentar, Some("pair programming"));
         assert_eq!(
-            app.cache.get(&date).unwrap().as_ref().unwrap().active_entries()[1].kommentar,
+            app.cache
+                .get(&date)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .active_entries()[1]
+                .kommentar,
             Some("pair programming")
         );
 
@@ -2671,7 +2740,12 @@ Planet Express;4711;robot-bending;Fry;Leela;;;Girder_Bending_3026;Fry;;Intern;Gi
         )
         .unwrap();
 
-        let mut app = App::new(sample_days(), cfg, None, PathBuf::from("/tmp/bender_unused"));
+        let mut app = App::new(
+            sample_days(),
+            cfg,
+            None,
+            PathBuf::from("/tmp/bender_unused"),
+        );
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
 
@@ -2796,7 +2870,10 @@ MomCorp;4712;slurm-corp;Farnsworth;Hermes;;;Slurm_Factory;Farnsworth;;Projekt;Sl
 
         app.toggle_selected_account();
         assert_eq!(app.tracker.active().unwrap().account_index, 1);
-        assert_eq!(app.tracker.active().unwrap().account.unterkonto, "SP781-HPC");
+        assert_eq!(
+            app.tracker.active().unwrap().account.unterkonto,
+            "Slurm_Factory"
+        );
     }
 
     #[test]
@@ -2844,7 +2921,13 @@ MomCorp;4712;slurm-corp;Farnsworth;Hermes;;;Slurm_Factory;Farnsworth;;Projekt;Sl
         assert_eq!(parsed.active_entries().len(), 1);
         assert_eq!(parsed.active_entries()[0].nummer, 0);
         assert_eq!(
-            app.cache.get(&date).unwrap().as_ref().unwrap().active_entries().len(),
+            app.cache
+                .get(&date)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .active_entries()
+                .len(),
             1
         );
         assert_eq!(app.entries_state.selected(), Some(0));

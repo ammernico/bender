@@ -85,7 +85,12 @@ impl CatalogConfig {
                 );
             }
 
-            let get = |i: usize| fields.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
+            let get = |i: usize| {
+                fields
+                    .get(i)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
             let beschreibung = if fields.len() > 12 {
                 fields[11..]
                     .iter()
@@ -321,7 +326,8 @@ Planet Express;4712;deliveries;Farnsworth;Hermes;;;Space_Route_3026;Farnsworth;;
 
     #[test]
     fn parses_repo_config_toml() {
-        let cfg = Config::load_from(Path::new("config.toml")).expect("repo config.toml should load");
+        let cfg =
+            Config::load_from(Path::new("config.toml")).expect("repo config.toml should load");
         assert!(!cfg.accounts.is_empty());
         assert!(cfg.catalog_records().is_ok());
     }

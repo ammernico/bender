@@ -1,14 +1,14 @@
 /*
-* Lazy loading sorted struct for loading a year directory
-*
-* 365 -> entries in year directory
-* 12 -> sorted from entries
-* 31 -> sorted from months
-* 24 -> should not be loaded, just accessible
-* 60 -> "
-*
-* Only full minutes
-*/
+ * Lazy loading sorted struct for loading a year directory
+ *
+ * 365 -> entries in year directory
+ * 12 -> sorted from entries
+ * 31 -> sorted from months
+ * 24 -> should not be loaded, just accessible
+ * 60 -> "
+ *
+ * Only full minutes
+ */
 
 use chrono::{Datelike, NaiveDate};
 use std::fs;
@@ -132,10 +132,7 @@ impl Year {
         if !(1..=12).contains(&month_num) || !(1..=31).contains(&day_num) {
             return None;
         }
-        self.months[(month_num - 1) as usize]
-            .as_ref()?
-            .days[(day_num - 1) as usize]
-            .as_deref()
+        self.months[(month_num - 1) as usize].as_ref()?.days[(day_num - 1) as usize].as_deref()
     }
 
     /// Lazy load a specific month (1-indexed: 1 = Jan, 12 = Dec)
