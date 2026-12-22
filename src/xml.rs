@@ -997,7 +997,7 @@ mod tests {
             konto: "robot-bending",
             unterkonto: "Girder_Bending_3026",
             nummer: None,
-            kommentar: Some("ignored since existing comment wins"),
+            kommentar: Some("bend girders"),
         };
 
         let updated = update_xml_add_seconds(SAMPLE_XML, &target, 600, "2026-12-21T10:00:00Z")

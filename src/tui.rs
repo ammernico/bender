@@ -144,7 +144,7 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left => self.prev_period(),
             KeyCode::Char('l') | KeyCode::Right => self.next_period(),
             KeyCode::Char('a') => self.focus = Focus::Accounts,
-            KeyCode::Char('s') => self.stop_tracking(),
+            KeyCode::Char('s') => self.save_tracking(),
             KeyCode::Char('e') => self.open_edit_prompt(EditMode::Time),
             KeyCode::Char('c') => self.open_edit_prompt(EditMode::Comment),
             KeyCode::Char('+') | KeyCode::Char('=') if self.focus == Focus::Entries => {
@@ -401,17 +401,19 @@ impl App {
         }
     }
 
-    fn stop_tracking(&mut self) {
+    fn save_tracking(&mut self) {
         if self.tracker.active().is_none() {
+            self.status_message = Some(("No active session to save".to_string(), false));
             return;
         }
-        match self.tracker.stop(Utc::now()) {
+        match self.tracker.save(Utc::now()) {
             Ok(Some(report)) => self.apply_flush_report(report),
             Ok(None) => {
-                self.status_message = Some(("Stopped tracking (<1s, nothing written)".to_string(), false));
+                self.status_message =
+                    Some(("Nothing new to save (<1s elapsed)".to_string(), false));
             }
             Err(err) => {
-                self.status_message = Some((format!("Failed to write XML: {err:#}"), true));
+                self.status_message = Some((format!("Failed to save XML: {err:#}"), true));
             }
         }
     }
@@ -772,7 +774,7 @@ impl App {
 
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(" Time Tracker (writes on switch / stop / quit) ");
+            .title(" Time Tracker (writes on switch / save / quit) ");
         frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
     }
 
@@ -1150,7 +1152,7 @@ impl App {
             Span::styled("a", Style::default().fg(Color::Yellow)),
             Span::raw(": Accounts  "),
             Span::styled("s", Style::default().fg(Color::Yellow)),
-            Span::raw(": Stop  "),
+            Span::raw(": Save  "),
             Span::styled("Tab", Style::default().fg(Color::Yellow)),
             Span::raw(": Focus  "),
             Span::styled("q", Style::default().fg(Color::Yellow)),

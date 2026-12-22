@@ -78,13 +78,35 @@ impl Tracker {
         Ok(None)
     }
 
+    /// Flush the active session's elapsed seconds up to `now` to XML while
+    /// keeping the session running from `now`.
+    pub fn save(&mut self, now: DateTime<Utc>) -> anyhow::Result<Option<FlushReport>> {
+        let Some(session) = self.active.as_ref() else {
+            return Ok(None);
+        };
+        let report = self.flush_session(session, now)?;
+        if report.is_some()
+            && let Some(active) = self.active.as_mut()
+        {
+            active.started_at = now;
+        }
+        Ok(report)
+    }
+
     /// Stop the active session and flush its elapsed seconds (split by local date)
     /// to the corresponding `zeit-YYYY-MM-DD.xml` file(s).
     pub fn stop(&mut self, ended_at: DateTime<Utc>) -> anyhow::Result<Option<FlushReport>> {
         let Some(session) = self.active.take() else {
             return Ok(None);
         };
+        self.flush_session(&session, ended_at)
+    }
 
+    fn flush_session(
+        &self,
+        session: &ActiveSession,
+        ended_at: DateTime<Utc>,
+    ) -> anyhow::Result<Option<FlushReport>> {
         let segments = split_by_local_day(session.started_at, ended_at);
         let total_seconds: i64 = segments.iter().map(|(_, secs)| *secs).sum();
         if total_seconds <= 0 {
@@ -272,6 +294,40 @@ mod tests {
         let report = tracker.stop(t0).unwrap();
         assert!(report.is_none());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_flushes_and_keeps_tracking_without_double_counting() {
+        let dir = std::env::temp_dir().join("bender_tracker_test_save");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut tracker = Tracker::new(dir.clone());
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + Duration::seconds(600);
+        let t2 = t1 + Duration::seconds(300);
+
+        tracker
+            .toggle_or_switch(0, sample_account("A1", "Sub1"), t0)
+            .unwrap();
+
+        let saved = tracker.save(t1).unwrap().unwrap();
+        assert_eq!(saved.total_seconds, 600);
+        assert!(tracker.active().is_some());
+        assert_eq!(tracker.active().unwrap().started_at, t1);
+        assert_eq!(tracker.elapsed_seconds(t1), 0);
+
+        let path = &saved.updated_days[0].1;
+        assert_eq!(xml::parse_file(path).unwrap().total_seconds(), 600);
+
+        let stopped = tracker.stop(t2).unwrap().unwrap();
+        assert_eq!(stopped.total_seconds, 300);
+        assert!(tracker.active().is_none());
+        assert_eq!(xml::parse_file(path).unwrap().total_seconds(), 900);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
