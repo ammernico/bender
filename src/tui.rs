@@ -4,7 +4,11 @@ use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
 use chrono::{Datelike, Duration, IsoWeek, Local, NaiveDate, Utc, Weekday};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -111,6 +115,9 @@ pub struct App {
     days_state: TableState,
     entries_state: TableState,
     accounts_state: TableState,
+    days_area: Rect,
+    entries_area: Rect,
+    accounts_area: Rect,
     edit_prompt: Option<EditPrompt>,
     delete_prompt: Option<DeletePrompt>,
     add_prompt: Option<AddEntryPrompt>,
@@ -155,6 +162,9 @@ impl App {
             days_state: TableState::default(),
             entries_state: TableState::default(),
             accounts_state,
+            days_area: Rect::default(),
+            entries_area: Rect::default(),
+            accounts_area: Rect::default(),
             edit_prompt: None,
             delete_prompt: None,
             add_prompt: None,
@@ -167,16 +177,91 @@ impl App {
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        let _mouse = MouseCaptureGuard::enable()?;
         while !self.should_quit {
             terminal.draw(|frame| self.draw(frame))?;
-            if event::poll(StdDuration::from_secs(1))?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                self.handle_key(key);
+            if event::poll(StdDuration::from_secs(1))? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
+                    Event::Mouse(mouse) => self.handle_mouse(mouse),
+                    _ => {}
+                }
             }
         }
         Ok(())
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.edit_prompt.is_some()
+            || self.delete_prompt.is_some()
+            || self.add_prompt.is_some()
+            || self.session_comment_prompt.is_some()
+        {
+            return;
+        }
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(self.days_area, mouse.column, mouse.row) {
+                    self.focus = Focus::Days;
+                    let len = self.visible_indices().len();
+                    if let Some(row) =
+                        clicked_table_row(self.days_area, mouse.row, self.days_state.offset(), len)
+                    {
+                        self.days_state.select(Some(row));
+                        self.reset_entries_selection();
+                    }
+                } else if rect_contains(self.entries_area, mouse.column, mouse.row) {
+                    self.focus = Focus::Entries;
+                    let len = self.selected_active_entry_count();
+                    if let Some(row) = clicked_table_row(
+                        self.entries_area,
+                        mouse.row,
+                        self.entries_state.offset(),
+                        len,
+                    ) {
+                        self.entries_state.select(Some(row));
+                    }
+                } else if rect_contains(self.accounts_area, mouse.column, mouse.row) {
+                    self.focus = Focus::Accounts;
+                    let len = self.config.accounts.len();
+                    if let Some(row) = clicked_table_row(
+                        self.accounts_area,
+                        mouse.row,
+                        self.accounts_state.offset(),
+                        len,
+                    ) {
+                        self.accounts_state.select(Some(row));
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if self.focus_area_at(mouse.column, mouse.row) {
+                    self.move_selection(-1);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.focus_area_at(mouse.column, mouse.row) {
+                    self.move_selection(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn focus_area_at(&mut self, column: u16, row: u16) -> bool {
+        if rect_contains(self.days_area, column, row) {
+            self.focus = Focus::Days;
+            true
+        } else if rect_contains(self.entries_area, column, row) {
+            self.focus = Focus::Entries;
+            true
+        } else if rect_contains(self.accounts_area, column, row) {
+            self.focus = Focus::Accounts;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn flush_on_exit(&mut self) -> anyhow::Result<()> {
@@ -1338,6 +1423,10 @@ impl App {
         ])
         .areas(frame.area());
 
+        self.days_area = days_area;
+        self.entries_area = detail_area;
+        self.accounts_area = accounts_area;
+
         self.draw_header(frame, header_area);
         self.draw_tracker_bar(frame, tracker_area);
         self.draw_days_table(frame, days_area);
@@ -2286,6 +2375,38 @@ impl App {
     }
 }
 
+struct MouseCaptureGuard;
+
+impl MouseCaptureGuard {
+    fn enable() -> io::Result<Self> {
+        execute!(io::stdout(), EnableMouseCapture)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for MouseCaptureGuard {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+}
+
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+fn clicked_table_row(area: Rect, row: u16, offset: usize, len: usize) -> Option<usize> {
+    let data_start = area.y.saturating_add(2);
+    let data_end = area.y.saturating_add(area.height.saturating_sub(1));
+    if row < data_start || row >= data_end {
+        return None;
+    }
+    let idx = offset + (row - data_start) as usize;
+    (idx < len).then_some(idx)
+}
+
 fn move_table_state(state: &mut TableState, len: usize, delta: isize) {
     if len == 0 {
         state.select(None);
@@ -3088,5 +3209,58 @@ MomCorp;4712;slurm-corp;Farnsworth;Hermes;;;Slurm_Factory;Farnsworth;;Projekt;Sl
         assert!(accounts_footer.contains("Start/Stop"));
         assert!(!accounts_footer.contains("Del"));
         assert!(!accounts_footer.contains("+/-"));
+    }
+
+    #[test]
+    fn mouse_clicks_switch_focus_and_select_rows() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = test_app(sample_days());
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+
+        let click = |column: u16, row: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // Click inside Entries pane
+        let entries_area = app.entries_area;
+        app.handle_mouse(click(entries_area.x + 1, entries_area.y + 1));
+        assert_eq!(app.focus, Focus::Entries);
+
+        // Click inside Accounts pane
+        let accounts_area = app.accounts_area;
+        app.handle_mouse(click(accounts_area.x + 1, accounts_area.y + 1));
+        assert_eq!(app.focus, Focus::Accounts);
+
+        // Click first data row in Days pane (selects index 0)
+        let days_area = app.days_area;
+        app.handle_mouse(click(days_area.x + 2, days_area.y + 2));
+        assert_eq!(app.focus, Focus::Days);
+        assert_eq!(app.days_state.selected(), Some(0));
+
+        // Clicking second data row in Days pane selects index 1
+        app.handle_mouse(click(days_area.x + 2, days_area.y + 3));
+        assert_eq!(app.focus, Focus::Days);
+        assert_eq!(app.days_state.selected(), Some(1));
+
+        // Click ignored while a prompt is open
+        app.delete_prompt = Some(DeletePrompt {
+            date: NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(),
+            path: PathBuf::from("/tmp/zeit-2026-11-20.xml"),
+            abteilung: "Planet Express".to_string(),
+            konto: "deliveries".to_string(),
+            unterkonto: "Space_Route_3026".to_string(),
+            nummer: 0,
+            sekunden: 600,
+            kommentar: None,
+        });
+        app.handle_mouse(click(accounts_area.x + 1, accounts_area.y + 1));
+        assert_eq!(app.focus, Focus::Days);
     }
 }
