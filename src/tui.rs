@@ -2203,30 +2203,86 @@ impl App {
         }
     }
 
+    fn footer_line(&self) -> Line<'static> {
+        let key = |s: &'static str| Span::styled(s, Style::default().fg(Color::Yellow));
+        let lbl = |s: &'static str| Span::raw(s);
+        let focus_tag = |s: &'static str| {
+            Span::styled(
+                s,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+        };
+
+        let mut spans = match self.focus {
+            Focus::Days => vec![
+                focus_tag(" [Days] "),
+                key("1/2/3"),
+                lbl(": Y/M/W  "),
+                key("h/l ←/→"),
+                lbl(": Period  "),
+                key("j/k ↑/↓"),
+                lbl(": Move  "),
+                key("Enter"),
+                lbl(": Parse  "),
+                key("r"),
+                lbl(": Reload  "),
+                key("n"),
+                lbl(": New  "),
+                key("a"),
+                lbl(": Accounts  "),
+                key("s"),
+                lbl(": Save  "),
+            ],
+            Focus::Entries => vec![
+                focus_tag(" [Entries] "),
+                key("j/k ↑/↓"),
+                lbl(": Move  "),
+                key("e"),
+                lbl(": Time  "),
+                key("c"),
+                lbl(": Note  "),
+                key("d"),
+                lbl(": Del  "),
+                key("+/-"),
+                lbl(": ±15m  "),
+                key("n"),
+                lbl(": New  "),
+                key("r"),
+                lbl(": Reload  "),
+                key("a"),
+                lbl(": Accounts  "),
+                key("s"),
+                lbl(": Save  "),
+            ],
+            Focus::Accounts => vec![
+                focus_tag(" [Accounts] "),
+                key("j/k ↑/↓"),
+                lbl(": Move  "),
+                key("Enter"),
+                lbl(": Start/Stop  "),
+                key("c"),
+                lbl(": Note  "),
+                key("n"),
+                lbl(": Temp acc  "),
+                key("s"),
+                lbl(": Save  "),
+                key("1/2/3"),
+                lbl(": Y/M/W  "),
+            ],
+        };
+
+        spans.push(key("Tab"));
+        spans.push(lbl(": Focus  "));
+        spans.push(key("q"));
+        spans.push(lbl(": Quit"));
+
+        Line::from(spans)
+    }
+
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let help = Line::from(vec![
-            Span::styled(" 1/2/3", Style::default().fg(Color::Yellow)),
-            Span::raw(": Y/M/W  "),
-            Span::styled("h/l ←/→", Style::default().fg(Color::Yellow)),
-            Span::raw(": Period  "),
-            Span::styled("j/k ↑/↓", Style::default().fg(Color::Yellow)),
-            Span::raw(": Move  "),
-            Span::styled("Enter", Style::default().fg(Color::Yellow)),
-            Span::raw(": Parse/Switch  "),
-            Span::styled("e/c/d/+/-", Style::default().fg(Color::Yellow)),
-            Span::raw(": Time/Note/Del  "),
-            Span::styled("n", Style::default().fg(Color::Yellow)),
-            Span::raw(": New  "),
-            Span::styled("a", Style::default().fg(Color::Yellow)),
-            Span::raw(": Accounts  "),
-            Span::styled("s", Style::default().fg(Color::Yellow)),
-            Span::raw(": Save  "),
-            Span::styled("Tab", Style::default().fg(Color::Yellow)),
-            Span::raw(": Focus  "),
-            Span::styled("q", Style::default().fg(Color::Yellow)),
-            Span::raw(": Quit"),
-        ]);
-        frame.render_widget(Paragraph::new(help), area);
+        frame.render_widget(Paragraph::new(self.footer_line()), area);
     }
 }
 
@@ -2992,5 +3048,45 @@ MomCorp;4712;slurm-corp;Farnsworth;Hermes;;;Slurm_Factory;Farnsworth;;Projekt;Sl
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
+
+    #[test]
+    fn shows_context_relevant_footer_for_each_focus() {
+        let mut app = test_app(sample_days());
+
+        app.focus = Focus::Days;
+        let days_footer: String = app
+            .footer_line()
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(days_footer.contains("[Days]"));
+        assert!(days_footer.contains("Enter: Parse"));
+        assert!(!days_footer.contains("Del"));
+        assert!(!days_footer.contains("+/-"));
+
+        app.focus = Focus::Entries;
+        let entries_footer: String = app
+            .footer_line()
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(entries_footer.contains("[Entries]"));
+        assert!(entries_footer.contains("d: Del"));
+        assert!(entries_footer.contains("+/-"));
+
+        app.focus = Focus::Accounts;
+        let accounts_footer: String = app
+            .footer_line()
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(accounts_footer.contains("[Accounts]"));
+        assert!(accounts_footer.contains("Start/Stop"));
+        assert!(!accounts_footer.contains("Del"));
+        assert!(!accounts_footer.contains("+/-"));
     }
 }
