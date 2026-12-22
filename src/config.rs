@@ -200,10 +200,12 @@ impl Config {
     pub fn load() -> anyhow::Result<(Self, Option<PathBuf>)> {
         for candidate in candidate_paths() {
             if candidate.is_file() {
+                tracing::info!(path = %candidate.display(), "loading config");
                 let cfg = Self::load_from(&candidate)?;
                 return Ok((cfg, Some(candidate)));
             }
         }
+        tracing::debug!("no config.toml found, using defaults");
         Ok((Self::default(), None))
     }
 
@@ -212,9 +214,17 @@ impl Config {
             .with_context(|| format!("failed to read config file '{}'", path.display()))?;
         let cfg: Self = toml::from_str(&contents)
             .with_context(|| format!("failed to parse config file '{}'", path.display()))?;
-        cfg.catalog
+        let catalog_count = cfg
+            .catalog
             .parse_records()
-            .with_context(|| format!("failed to parse [catalog].csv in '{}'", path.display()))?;
+            .with_context(|| format!("failed to parse [catalog].csv in '{}'", path.display()))?
+            .len();
+        tracing::debug!(
+            path = %path.display(),
+            accounts = cfg.accounts.len(),
+            catalog_records = catalog_count,
+            "parsed config"
+        );
         Ok(cfg)
     }
 

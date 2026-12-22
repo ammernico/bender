@@ -60,6 +60,7 @@ impl Year {
             }
         }
 
+        let mut loaded = 0usize;
         for entry in fs::read_dir(&self.year_path)? {
             let entry = entry?;
             let path = entry.path();
@@ -77,10 +78,16 @@ impl Year {
                     && day_idx < 31
                 {
                     month_data.days[day_idx] = Some(path);
+                    loaded += 1;
                 }
             }
         }
 
+        tracing::debug!(
+            year_dir = %self.year_path.display(),
+            files = loaded,
+            "loaded archive year"
+        );
         Ok(())
     }
 

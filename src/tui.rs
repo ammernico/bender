@@ -415,6 +415,7 @@ impl App {
                                 format!("Added temporary account '* {name}' (in memory only)"),
                                 false,
                             ));
+                            tracing::info!(account = %name, "added temporary account");
                         } else if let Some(p) = &mut self.add_prompt {
                             p.step = AddEntryStep::EnterDetails {
                                 record: Box::new(record),
@@ -637,6 +638,11 @@ impl App {
                 ));
             }
             Err(err) => {
+                tracing::error!(
+                    path = %path.display(),
+                    error = %format!("{err:#}"),
+                    "failed to add entry to XML"
+                );
                 if let Some(AddEntryPrompt {
                     step: AddEntryStep::EnterDetails { error, .. },
                     ..
@@ -761,6 +767,12 @@ impl App {
                 ));
             }
             Err(err) => {
+                tracing::error!(
+                    path = %prompt.path.display(),
+                    nummer = prompt.nummer,
+                    error = %format!("{err:#}"),
+                    "failed to delete entry"
+                );
                 self.status_message = Some((format!("Failed to delete entry: {err:#}"), true));
             }
         }
@@ -852,6 +864,12 @@ impl App {
                 ));
             }
             Err(err) => {
+                tracing::error!(
+                    path = %data.path.display(),
+                    nummer = data.nummer,
+                    error = %format!("{err:#}"),
+                    "failed to edit entry comment"
+                );
                 self.status_message = Some((format!("Failed to edit comment: {err:#}"), true));
             }
         }
@@ -904,6 +922,13 @@ impl App {
                 ));
             }
             Err(err) => {
+                tracing::error!(
+                    path = %data.path.display(),
+                    nummer = data.nummer,
+                    delta_seconds,
+                    error = %format!("{err:#}"),
+                    "failed to adjust entry duration"
+                );
                 self.status_message = Some((format!("Failed to edit XML: {err:#}"), true));
             }
         }
@@ -911,6 +936,7 @@ impl App {
 
     fn request_quit(&mut self) {
         if let Err(err) = self.flush_on_exit() {
+            tracing::error!(error = %format!("{err:#}"), "failed to save active session on exit");
             self.status_message = Some((format!("Failed to save on exit: {err:#}"), true));
         }
         self.should_quit = true;
@@ -937,6 +963,7 @@ impl App {
                 }
             }
             Err(err) => {
+                tracing::error!(error = %format!("{err:#}"), "failed to toggle account session");
                 self.status_message = Some((format!("Failed to write XML: {err:#}"), true));
             }
         }
@@ -1039,6 +1066,7 @@ impl App {
                         ));
                     }
                     Err(err) => {
+                        tracing::error!(error = %format!("{err:#}"), "failed to save active session");
                         self.status_message = Some((format!("Failed to save XML: {err:#}"), true));
                     }
                 }
@@ -1257,7 +1285,11 @@ impl App {
         if !force_reload && self.cache.contains_key(&date) {
             return;
         }
-        let parsed = xml::parse_file(&path).map_err(|e| format!("{e:#}"));
+        let parsed = xml::parse_file(&path).map_err(|e| {
+            let msg = format!("{e:#}");
+            tracing::error!(path = %path.display(), error = %msg, "failed to parse selected day XML");
+            msg
+        });
         self.cache.insert(date, parsed);
         self.reset_entries_selection();
     }

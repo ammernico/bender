@@ -81,6 +81,13 @@ impl Tracker {
             account,
             started_at: now,
         });
+        if let Some(active) = &self.active {
+            tracing::info!(
+                account = active.account.display_name(),
+                account_index,
+                "started tracking session"
+            );
+        }
         Ok(None)
     }
 
@@ -116,6 +123,10 @@ impl Tracker {
         let segments = split_by_local_day(session.started_at, ended_at);
         let total_seconds: i64 = segments.iter().map(|(_, secs)| *secs).sum();
         if total_seconds <= 0 {
+            tracing::debug!(
+                account = session.account.display_name(),
+                "skipping zero-second session flush"
+            );
             return Ok(None);
         }
 
@@ -137,6 +148,12 @@ impl Tracker {
             updated_days.push((date, path));
         }
 
+        tracing::info!(
+            account = session.account.display_name(),
+            total_seconds,
+            days = updated_days.len(),
+            "flushed tracking session"
+        );
         Ok(Some(FlushReport {
             account_name: session.account.display_name().to_string(),
             total_seconds,

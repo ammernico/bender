@@ -164,7 +164,15 @@ pub fn parse_xml(xml: &str) -> Result<SctimeFile, quick_xml::DeError> {
 pub fn parse_file(path: &Path) -> anyhow::Result<SctimeFile> {
     let contents = fs::read_to_string(path)
         .with_context(|| format!("failed to read XML file '{}'", path.display()))?;
-    parse_xml(&contents).with_context(|| format!("failed to parse XML file '{}'", path.display()))
+    let parsed = parse_xml(&contents)
+        .with_context(|| format!("failed to parse XML file '{}'", path.display()))?;
+    tracing::debug!(
+        path = %path.display(),
+        active_entries = parsed.active_entries().len(),
+        total_seconds = parsed.total_seconds(),
+        "parsed XML file"
+    );
+    Ok(parsed)
 }
 
 /// Add `delta_seconds` to the target account entry in `path`, adding a bender
@@ -285,6 +293,20 @@ fn write_entry_update_impl(
         .with_context(|| format!("failed to write temp XML file '{}'", tmp_path.display()))?;
     fs::rename(&tmp_path, path)
         .with_context(|| format!("failed to replace XML file '{}'", path.display()))?;
+    tracing::debug!(
+        path = %path.display(),
+        abteilung = target.abteilung,
+        konto = target.konto,
+        unterkonto = target.unterkonto,
+        nummer = ?target.nummer,
+        op = match update {
+            EntryUpdate::AddSeconds { clamp_zero: false, .. } => "add_seconds",
+            EntryUpdate::AddSeconds { clamp_zero: true, .. } => "adjust_seconds",
+            EntryUpdate::SetComment { .. } => "set_comment",
+            EntryUpdate::Delete => "delete",
+        },
+        "updated XML file"
+    );
     Ok(())
 }
 
