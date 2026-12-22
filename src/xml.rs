@@ -217,6 +217,15 @@ pub fn update_entry_comment(
     write_entry_update_impl(path, target, EntryUpdate::SetComment { comment }, saved_at)
 }
 
+/// Delete an existing target entry from `path`.
+pub fn delete_entry(
+    path: &Path,
+    target: &EntryTarget<'_>,
+    saved_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    write_entry_update_impl(path, target, EntryUpdate::Delete, saved_at)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum EntryUpdate<'a> {
     AddSeconds {
@@ -226,6 +235,7 @@ enum EntryUpdate<'a> {
     SetComment {
         comment: &'a str,
     },
+    Delete,
 }
 
 fn write_entry_update_impl(
@@ -240,6 +250,8 @@ fn write_entry_update_impl(
             .with_context(|| format!("failed to read XML file '{}'", path.display()))?
     } else if matches!(update, EntryUpdate::SetComment { .. }) {
         anyhow::bail!("cannot edit comment: XML file '{}' does not exist", path.display());
+    } else if matches!(update, EntryUpdate::Delete) {
+        anyhow::bail!("cannot delete entry: XML file '{}' does not exist", path.display());
     } else {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE settings>\n<!--{BENDER_XML_COMMENT}-->\n<sctime date=\"{saved_at_str}\">\n <general>\n  <aktives_konto abteilung=\"\" index=\"0\" konto=\"\" unterkonto=\"\"/>\n </general>\n <punchclock/>\n</sctime>\n"
@@ -326,6 +338,16 @@ pub fn update_xml_comment(
         EntryUpdate::SetComment { comment },
         saved_at_rfc3339,
     )
+}
+
+/// Pure XML rewrite that deletes an existing `<eintrag>` identified by `target`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn update_xml_delete_entry(
+    xml: &str,
+    target: &EntryTarget<'_>,
+    saved_at_rfc3339: &str,
+) -> anyhow::Result<String> {
+    update_xml_impl(xml, target, EntryUpdate::Delete, saved_at_rfc3339)
 }
 
 struct RawAbteilung {
@@ -621,6 +643,40 @@ fn update_xml_impl(
 
     // Apply update to matching entry; create missing hierarchy only when adding time.
     match update {
+        EntryUpdate::Delete => {
+            let abt = abteilungen
+                .iter_mut()
+                .find(|a| a.name() == Some(target.abteilung))
+                .with_context(|| format!("abteilung '{}' not found", target.abteilung))?;
+            let konto = abt
+                .konten
+                .iter_mut()
+                .find(|k| k.name() == Some(target.konto))
+                .with_context(|| format!("konto '{}' not found", target.konto))?;
+            let unter = konto
+                .unterkonten
+                .iter_mut()
+                .find(|u| u.name() == Some(target.unterkonto))
+                .with_context(|| format!("unterkonto '{}' not found", target.unterkonto))?;
+            let expected_nummer = target.nummer;
+            let idx = unter
+                .eintraege
+                .iter()
+                .position(|e| match expected_nummer {
+                    Some(n) => e.nummer() == n,
+                    None => true,
+                })
+                .with_context(|| {
+                    format!(
+                        "entry #{} not found in '{} / {} / {}'",
+                        expected_nummer.unwrap_or(0),
+                        target.abteilung,
+                        target.konto,
+                        target.unterkonto
+                    )
+                })?;
+            unter.eintraege.remove(idx);
+        }
         EntryUpdate::SetComment { comment } => {
             let abt = abteilungen
                 .iter_mut()
@@ -1203,5 +1259,64 @@ mod tests {
             kommentar: None,
         };
         assert!(update_xml_comment(SAMPLE_XML, &target, "note", "2026-12-22T09:00:00Z").is_err());
+    }
+
+    #[test]
+    fn deletes_specific_entry_and_prunes_empty_hierarchy() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE settings>
+<sctime>
+ <abteilung name="A">
+  <konto name="K">
+   <unterkonto name="U">
+    <eintrag nummer="0" sekunden="3600" abzurechnende_sekunden="3600" kommentar="first"/>
+    <eintrag nummer="1" sekunden="1800" abzurechnende_sekunden="1800" kommentar="second"/>
+   </unterkonto>
+  </konto>
+ </abteilung>
+</sctime>"#;
+
+        let target_first = EntryTarget {
+            abteilung: "A",
+            konto: "K",
+            unterkonto: "U",
+            nummer: Some(0),
+            kommentar: Some("first"),
+        };
+        let after_first = update_xml_delete_entry(xml, &target_first, "2026-12-22T17:00:00Z")
+            .expect("delete should succeed");
+        let parsed = parse_xml(&after_first).expect("updated XML should parse");
+        let entries = parsed.active_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].nummer, 1);
+        assert_eq!(entries[0].kommentar, Some("second"));
+        assert_eq!(parsed.total_seconds(), 1800);
+
+        let target_second = EntryTarget {
+            abteilung: "A",
+            konto: "K",
+            unterkonto: "U",
+            nummer: Some(1),
+            kommentar: Some("second"),
+        };
+        let after_second =
+            update_xml_delete_entry(&after_first, &target_second, "2026-12-22T17:01:00Z")
+                .expect("delete second should succeed");
+        let parsed2 = parse_xml(&after_second).expect("updated XML should parse");
+        assert!(parsed2.active_entries().is_empty());
+        assert!(parsed2.abteilungen.is_empty());
+        assert!(!after_second.contains("<abteilung"));
+    }
+
+    #[test]
+    fn errors_when_deleting_missing_entry() {
+        let target = EntryTarget {
+            abteilung: "Planet Express",
+            konto: "deliveries",
+            unterkonto: "Space_Route_3026",
+            nummer: Some(99),
+            kommentar: None,
+        };
+        assert!(update_xml_delete_entry(SAMPLE_XML, &target, "2026-12-22T17:00:00Z").is_err());
     }
 }

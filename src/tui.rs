@@ -50,6 +50,17 @@ struct EditPrompt {
     error: Option<String>,
 }
 
+struct DeletePrompt {
+    date: NaiveDate,
+    path: PathBuf,
+    abteilung: String,
+    konto: String,
+    unterkonto: String,
+    nummer: u32,
+    sekunden: i64,
+    kommentar: Option<String>,
+}
+
 enum AddEntryStep {
     PickAccount {
         filter: String,
@@ -99,6 +110,7 @@ pub struct App {
     entries_state: TableState,
     accounts_state: TableState,
     edit_prompt: Option<EditPrompt>,
+    delete_prompt: Option<DeletePrompt>,
     add_prompt: Option<AddEntryPrompt>,
     session_comment_prompt: Option<SessionCommentPrompt>,
     status_message: Option<(String, bool)>,
@@ -142,6 +154,7 @@ impl App {
             entries_state: TableState::default(),
             accounts_state,
             edit_prompt: None,
+            delete_prompt: None,
             add_prompt: None,
             session_comment_prompt: None,
             status_message: None,
@@ -181,6 +194,10 @@ impl App {
             self.handle_edit_prompt_key(key);
             return;
         }
+        if self.delete_prompt.is_some() {
+            self.handle_delete_prompt_key(key);
+            return;
+        }
         if self.add_prompt.is_some() {
             self.handle_add_prompt_key(key);
             return;
@@ -201,6 +218,9 @@ impl App {
             KeyCode::Char('s') => self.open_save_prompt(),
             KeyCode::Char('n') => self.open_add_prompt(self.focus == Focus::Accounts),
             KeyCode::Char('e') => self.open_edit_prompt(EditMode::Time),
+            KeyCode::Char('d') | KeyCode::Delete if self.focus == Focus::Entries => {
+                self.open_delete_prompt();
+            }
             KeyCode::Char('c') => {
                 if self.focus == Focus::Accounts {
                     self.open_account_comment_prompt();
@@ -649,6 +669,108 @@ impl App {
             input: String::new(),
             error: None,
         })
+    }
+
+    fn open_delete_prompt(&mut self) {
+        let Some((date, path)) = self.selected_day().map(|(d, p)| (d, p.clone())) else {
+            self.status_message = Some((
+                "Select a parsed day with an entry to delete".to_string(),
+                false,
+            ));
+            return;
+        };
+        let Some(row_idx) = self.entries_state.selected() else {
+            self.status_message = Some((
+                "Select an entry to delete".to_string(),
+                false,
+            ));
+            return;
+        };
+        let Some(Ok(file)) = self.cache.get(&date) else {
+            self.status_message = Some((
+                "Select a parsed day with an entry to delete".to_string(),
+                false,
+            ));
+            return;
+        };
+        let active = file.active_entries();
+        let Some(entry) = active.get(row_idx) else {
+            self.status_message = Some((
+                "Select an entry to delete".to_string(),
+                false,
+            ));
+            return;
+        };
+        self.focus = Focus::Entries;
+        self.delete_prompt = Some(DeletePrompt {
+            date,
+            path,
+            abteilung: entry.abteilung.to_string(),
+            konto: entry.konto.to_string(),
+            unterkonto: entry.unterkonto.to_string(),
+            nummer: entry.nummer,
+            sekunden: entry.sekunden,
+            kommentar: entry.kommentar.map(str::to_string),
+        });
+    }
+
+    fn handle_delete_prompt_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.delete_prompt = None;
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.confirm_delete_prompt();
+            }
+            _ => {}
+        }
+    }
+
+    fn confirm_delete_prompt(&mut self) {
+        let Some(prompt) = self.delete_prompt.take() else {
+            return;
+        };
+        let target = EntryTarget {
+            abteilung: &prompt.abteilung,
+            konto: &prompt.konto,
+            unterkonto: &prompt.unterkonto,
+            nummer: Some(prompt.nummer),
+            kommentar: prompt.kommentar.as_deref(),
+        };
+        match xml::delete_entry(&prompt.path, &target, Utc::now()) {
+            Ok(()) => {
+                let prev_row = self.entries_state.selected().unwrap_or(0);
+                let parsed = xml::parse_file(&prompt.path).map_err(|e| format!("{e:#}"));
+                let new_len = match &parsed {
+                    Ok(file) => file.active_entries().len(),
+                    Err(_) => 0,
+                };
+                self.cache.insert(prompt.date, parsed);
+                self.entries_state.select(if new_len == 0 {
+                    None
+                } else {
+                    Some(prev_row.min(new_len - 1))
+                });
+
+                let file_name = prompt
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("XML");
+                self.status_message = Some((
+                    format!(
+                        "Deleted '{} #{}' ({}) from {file_name}",
+                        prompt.unterkonto,
+                        prompt.nummer,
+                        format_duration(prompt.sekunden),
+                    ),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.status_message = Some((format!("Failed to delete entry: {err:#}"), true));
+            }
+        }
     }
 
     fn open_edit_prompt(&mut self, mode: EditMode) {
@@ -1187,6 +1309,8 @@ impl App {
         self.draw_footer(frame, footer_area);
         if self.edit_prompt.is_some() {
             self.draw_edit_prompt(frame);
+        } else if self.delete_prompt.is_some() {
+            self.draw_delete_prompt(frame);
         } else if self.add_prompt.is_some() {
             self.draw_add_prompt(frame);
         } else if self.session_comment_prompt.is_some() {
@@ -1446,6 +1570,67 @@ impl App {
                 frame.render_widget(Paragraph::new(lines).block(block), popup);
             }
         }
+    }
+
+    fn draw_delete_prompt(&self, frame: &mut Frame) {
+        let Some(prompt) = &self.delete_prompt else {
+            return;
+        };
+
+        let area = frame.area();
+        let width = area.width.min(64);
+        let height = area.height.min(if prompt.kommentar.is_some() { 8 } else { 7 });
+        let popup = Rect {
+            x: area.x + (area.width.saturating_sub(width)) / 2,
+            y: area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        };
+
+        frame.render_widget(Clear, popup);
+
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "Delete this entry from XML?",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(vec![
+                Span::styled("Entry: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!(
+                        "{} / {} / {} (#{})",
+                        prompt.abteilung, prompt.konto, prompt.unterkonto, prompt.nummer
+                    ),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Time:  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(format_duration(prompt.sekunden)),
+            ]),
+        ];
+
+        if let Some(comment) = &prompt.kommentar {
+            lines.push(Line::from(vec![
+                Span::styled("Note:  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(comment.as_str()),
+            ]));
+        }
+
+        lines.push(Line::from(vec![
+            Span::styled("Enter/y", Style::default().fg(Color::Red)),
+            Span::raw(": Delete   "),
+            Span::styled("Esc/n", Style::default().fg(Color::Yellow)),
+            Span::raw(": Cancel"),
+        ]));
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Red))
+            .title(format!(" Delete Entry — {} ", prompt.date.format("%Y-%m-%d")));
+        frame.render_widget(Paragraph::new(lines).block(block), popup);
     }
 
     fn draw_edit_prompt(&self, frame: &mut Frame) {
@@ -1966,8 +2151,8 @@ impl App {
             Span::raw(": Move  "),
             Span::styled("Enter", Style::default().fg(Color::Yellow)),
             Span::raw(": Parse/Switch  "),
-            Span::styled("e/c/+/-", Style::default().fg(Color::Yellow)),
-            Span::raw(": Time/Note  "),
+            Span::styled("e/c/d/+/-", Style::default().fg(Color::Yellow)),
+            Span::raw(": Time/Note/Del  "),
             Span::styled("n", Style::default().fg(Color::Yellow)),
             Span::raw(": New  "),
             Span::styled("a", Style::default().fg(Color::Yellow)),
@@ -2612,5 +2797,85 @@ MomCorp;4712;slurm-corp;Farnsworth;Hermes;;;Slurm_Factory;Farnsworth;;Projekt;Sl
         app.toggle_selected_account();
         assert_eq!(app.tracker.active().unwrap().account_index, 1);
         assert_eq!(app.tracker.active().unwrap().account.unterkonto, "SP781-HPC");
+    }
+
+    #[test]
+    fn deletes_selected_entry_and_refreshes_cache() {
+        let dir = std::env::temp_dir().join("bender_tui_delete_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("zeit-2026-12-22.xml");
+        std::fs::write(
+            &file,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<sctime>
+ <abteilung name="A">
+  <konto name="K">
+   <unterkonto name="U">
+    <eintrag nummer="0" sekunden="3600" abzurechnende_sekunden="3600" kommentar="first"/>
+    <eintrag nummer="1" sekunden="1800" abzurechnende_sekunden="1800" kommentar="second"/>
+   </unterkonto>
+  </konto>
+ </abteilung>
+</sctime>"#,
+        )
+        .unwrap();
+
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let mut app = test_app(vec![(date, file.clone())]);
+        app.parse_selected(false);
+        app.focus = Focus::Entries;
+        app.entries_state.select(Some(1));
+
+        // Cancel first with 'n'
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(app.delete_prompt.is_some());
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+        assert!(app.delete_prompt.is_none());
+        assert_eq!(xml::parse_file(&file).unwrap().active_entries().len(), 2);
+
+        // Confirm delete with Enter
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(app.delete_prompt.is_some());
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.delete_prompt.is_none());
+
+        let parsed = xml::parse_file(&file).unwrap();
+        assert_eq!(parsed.active_entries().len(), 1);
+        assert_eq!(parsed.active_entries()[0].nummer, 0);
+        assert_eq!(
+            app.cache.get(&date).unwrap().as_ref().unwrap().active_entries().len(),
+            1
+        );
+        assert_eq!(app.entries_state.selected(), Some(0));
+
+        // Delete remaining entry
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')));
+        assert!(xml::parse_file(&file).unwrap().active_entries().is_empty());
+        assert_eq!(app.entries_state.selected(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_delete_prompt_without_panicking() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = test_app(sample_days());
+        app.delete_prompt = Some(DeletePrompt {
+            date: NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+            path: PathBuf::from("/tmp/zeit-2026-12-22.xml"),
+            abteilung: "Planet Express".to_string(),
+            konto: "deliveries".to_string(),
+            unterkonto: "Space_Route_3026".to_string(),
+            nummer: 1,
+            sekunden: 1800,
+            kommentar: Some("work to delete".to_string()),
+        });
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
     }
 }
