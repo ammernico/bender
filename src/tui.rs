@@ -11,8 +11,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::config::Config;
-use crate::tracker::{FlushReport, Tracker};
+use crate::config::{Config, CsvAccountRecord};
+use crate::tracker::{self, FlushReport, Tracker};
 use crate::xml::{self, EntryTarget, SctimeFile};
 
 const QUICK_NUDGE_SECONDS: i64 = 15 * 60;
@@ -50,11 +50,33 @@ struct EditPrompt {
     error: Option<String>,
 }
 
+enum AddEntryStep {
+    PickAccount {
+        filter: String,
+        selected: usize,
+    },
+    EnterDetails {
+        record: CsvAccountRecord,
+        duration: String,
+        comment: String,
+        editing_comment: bool,
+        error: Option<String>,
+    },
+}
+
+struct AddEntryPrompt {
+    date: NaiveDate,
+    path: PathBuf,
+    step: AddEntryStep,
+}
+
 pub struct App {
     days: Vec<(NaiveDate, PathBuf)>,
     cache: HashMap<NaiveDate, Result<SctimeFile, String>>,
     config: Config,
     config_path: Option<PathBuf>,
+    catalog: Vec<CsvAccountRecord>,
+    sctime_dir: PathBuf,
     tracker: Tracker,
     mode: ViewMode,
     anchor: NaiveDate,
@@ -63,6 +85,7 @@ pub struct App {
     entries_state: TableState,
     accounts_state: TableState,
     edit_prompt: Option<EditPrompt>,
+    add_prompt: Option<AddEntryPrompt>,
     status_message: Option<(String, bool)>,
     should_quit: bool,
 }
@@ -85,11 +108,15 @@ impl App {
             accounts_state.select(Some(0));
         }
 
+        let catalog = config.catalog_records().unwrap_or_default();
+
         let mut app = Self {
             days,
             cache: HashMap::new(),
             config,
             config_path,
+            catalog,
+            sctime_dir: sctime_dir.clone(),
             tracker: Tracker::new(sctime_dir),
             mode: ViewMode::Month,
             anchor,
@@ -98,6 +125,7 @@ impl App {
             entries_state: TableState::default(),
             accounts_state,
             edit_prompt: None,
+            add_prompt: None,
             status_message: None,
             should_quit: false,
         };
@@ -135,6 +163,10 @@ impl App {
             self.handle_edit_prompt_key(key);
             return;
         }
+        if self.add_prompt.is_some() {
+            self.handle_add_prompt_key(key);
+            return;
+        }
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
@@ -145,6 +177,7 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right => self.next_period(),
             KeyCode::Char('a') => self.focus = Focus::Accounts,
             KeyCode::Char('s') => self.save_tracking(),
+            KeyCode::Char('n') => self.open_add_prompt(),
             KeyCode::Char('e') => self.open_edit_prompt(EditMode::Time),
             KeyCode::Char('c') => self.open_edit_prompt(EditMode::Comment),
             KeyCode::Char('+') | KeyCode::Char('=') if self.focus == Focus::Entries => {
@@ -201,6 +234,353 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn open_add_prompt(&mut self) {
+        if self.catalog.is_empty() {
+            self.status_message = Some((
+                "No catalog entries in config.toml ([catalog].csv is empty)".to_string(),
+                false,
+            ));
+            return;
+        }
+        let (date, path) = self
+            .selected_day()
+            .map(|(d, p)| (d, p.clone()))
+            .unwrap_or_else(|| {
+                let d = self.anchor;
+                (d, tracker::resolve_day_xml_path(&self.sctime_dir, d))
+            });
+        self.add_prompt = Some(AddEntryPrompt {
+            date,
+            path,
+            step: AddEntryStep::PickAccount {
+                filter: String::new(),
+                selected: 0,
+            },
+        });
+    }
+
+    fn filtered_catalog_indices(&self, filter: &str) -> Vec<usize> {
+        let needle = filter.trim().to_lowercase();
+        self.catalog
+            .iter()
+            .enumerate()
+            .filter(|(_, rec)| {
+                if needle.is_empty() {
+                    return true;
+                }
+                rec.bereich.to_lowercase().contains(&needle)
+                    || rec.kostenstelle.to_lowercase().contains(&needle)
+                    || rec.kontenname.to_lowercase().contains(&needle)
+                    || rec.unterkonto.to_lowercase().contains(&needle)
+                    || rec.beschreibung.to_lowercase().contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    fn handle_add_prompt_key(&mut self, key: KeyEvent) {
+        let Some(prompt) = &self.add_prompt else {
+            return;
+        };
+        let is_pick = matches!(prompt.step, AddEntryStep::PickAccount { .. });
+        if is_pick {
+            match key.code {
+                KeyCode::Esc => {
+                    self.add_prompt = None;
+                }
+                KeyCode::Down => {
+                    let filter = match &self.add_prompt.as_ref().unwrap().step {
+                        AddEntryStep::PickAccount { filter, .. } => filter.clone(),
+                        _ => unreachable!(),
+                    };
+                    let len = self.filtered_catalog_indices(&filter).len();
+                    if let Some(AddEntryPrompt {
+                        step: AddEntryStep::PickAccount { selected, .. },
+                        ..
+                    }) = &mut self.add_prompt
+                        && len > 0
+                    {
+                        *selected = (*selected + 1).min(len - 1);
+                    }
+                }
+                KeyCode::Up => {
+                    if let Some(AddEntryPrompt {
+                        step: AddEntryStep::PickAccount { selected, .. },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        *selected = selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let filter = match &self.add_prompt.as_ref().unwrap().step {
+                        AddEntryStep::PickAccount { filter, .. } => filter.clone(),
+                        _ => unreachable!(),
+                    };
+                    let len = self.filtered_catalog_indices(&filter).len();
+                    if let Some(AddEntryPrompt {
+                        step: AddEntryStep::PickAccount { selected, .. },
+                        ..
+                    }) = &mut self.add_prompt
+                        && len > 0
+                    {
+                        *selected = (*selected + 1).min(len - 1);
+                    }
+                }
+                KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(AddEntryPrompt {
+                        step: AddEntryStep::PickAccount { selected, .. },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        *selected = selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Enter => {
+                    let (filter, selected) = match &self.add_prompt.as_ref().unwrap().step {
+                        AddEntryStep::PickAccount { filter, selected } => {
+                            (filter.clone(), *selected)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let matches = self.filtered_catalog_indices(&filter);
+                    if let Some(&cat_idx) = matches.get(selected) {
+                        let record = self.catalog[cat_idx].clone();
+                        if let Some(p) = &mut self.add_prompt {
+                            p.step = AddEntryStep::EnterDetails {
+                                record,
+                                duration: String::new(),
+                                comment: String::new(),
+                                editing_comment: false,
+                                error: None,
+                            };
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(AddEntryPrompt {
+                        step: AddEntryStep::PickAccount { filter, selected },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(AddEntryPrompt {
+                        step: AddEntryStep::PickAccount { filter, selected },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        filter.push(c);
+                        *selected = 0;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            match key.code {
+                KeyCode::Esc => {
+                    if let Some(p) = &mut self.add_prompt {
+                        p.step = AddEntryStep::PickAccount {
+                            filter: String::new(),
+                            selected: 0,
+                        };
+                    }
+                }
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                    if let Some(AddEntryPrompt {
+                        step:
+                            AddEntryStep::EnterDetails {
+                                editing_comment,
+                                error,
+                                ..
+                            },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        *editing_comment = !*editing_comment;
+                        *error = None;
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(AddEntryPrompt {
+                        step:
+                            AddEntryStep::EnterDetails {
+                                duration,
+                                comment,
+                                editing_comment,
+                                error,
+                                ..
+                            },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        if *editing_comment {
+                            comment.pop();
+                        } else {
+                            duration.pop();
+                        }
+                        *error = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    let editing_comment = match &self.add_prompt.as_ref().unwrap().step {
+                        AddEntryStep::EnterDetails {
+                            editing_comment, ..
+                        } => *editing_comment,
+                        _ => unreachable!(),
+                    };
+                    if !editing_comment {
+                        if let Some(AddEntryPrompt {
+                            step:
+                                AddEntryStep::EnterDetails {
+                                    duration,
+                                    editing_comment,
+                                    error,
+                                    ..
+                                },
+                            ..
+                        }) = &mut self.add_prompt
+                        {
+                            match parse_duration_delta(duration) {
+                                Ok(secs) if secs > 0 => {
+                                    *editing_comment = true;
+                                    *error = None;
+                                }
+                                Ok(_) => {
+                                    *error = Some("Duration must be positive".to_string());
+                                }
+                                Err(msg) => {
+                                    *error = Some(msg);
+                                }
+                            }
+                        }
+                    } else {
+                        self.submit_add_prompt();
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(AddEntryPrompt {
+                        step:
+                            AddEntryStep::EnterDetails {
+                                duration,
+                                comment,
+                                editing_comment,
+                                error,
+                                ..
+                            },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        if *editing_comment {
+                            comment.push(c);
+                        } else {
+                            duration.push(c);
+                        }
+                        *error = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn submit_add_prompt(&mut self) {
+        let Some(AddEntryPrompt {
+            date,
+            path,
+            step:
+                AddEntryStep::EnterDetails {
+                    record,
+                    duration,
+                    comment,
+                    ..
+                },
+        }) = &self.add_prompt
+        else {
+            return;
+        };
+
+        let seconds = match parse_duration_delta(duration) {
+            Ok(secs) if secs > 0 => secs,
+            Ok(_) => {
+                if let Some(AddEntryPrompt {
+                    step: AddEntryStep::EnterDetails { error, .. },
+                    ..
+                }) = &mut self.add_prompt
+                {
+                    *error = Some("Duration must be positive".to_string());
+                }
+                return;
+            }
+            Err(msg) => {
+                if let Some(AddEntryPrompt {
+                    step: AddEntryStep::EnterDetails { error, .. },
+                    ..
+                }) = &mut self.add_prompt
+                {
+                    *error = Some(msg);
+                }
+                return;
+            }
+        };
+
+        let date = *date;
+        let path = path.clone();
+        let record = record.clone();
+        let comment_trimmed = comment.trim().to_string();
+        let comment_opt = (!comment_trimmed.is_empty()).then_some(comment_trimmed.as_str());
+
+        let target = EntryTarget {
+            abteilung: &record.bereich,
+            konto: &record.kontenname,
+            unterkonto: &record.unterkonto,
+            nummer: None,
+            kommentar: comment_opt,
+        };
+
+        match xml::add_entry_seconds(&path, &target, seconds, Utc::now()) {
+            Ok(()) => {
+                self.add_prompt = None;
+                self.upsert_day(date, path.clone());
+                let parsed = xml::parse_file(&path).map_err(|e| format!("{e:#}"));
+                let new_len = match &parsed {
+                    Ok(file) => file.active_entries().len(),
+                    Err(_) => 0,
+                };
+                self.cache.insert(date, parsed);
+                self.anchor = date;
+                self.select_anchor_or_first();
+                self.entries_state.select(new_len.checked_sub(1));
+                self.focus = Focus::Entries;
+
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("XML");
+                self.status_message = Some((
+                    format!(
+                        "Added '{}' (+{}) to {file_name}",
+                        record.unterkonto,
+                        format_duration(seconds),
+                    ),
+                    false,
+                ));
+            }
+            Err(err) => {
+                if let Some(AddEntryPrompt {
+                    step: AddEntryStep::EnterDetails { error, .. },
+                    ..
+                }) = &mut self.add_prompt
+                {
+                    *error = Some(format!("Failed to write XML: {err:#}"));
+                }
+            }
         }
     }
 
@@ -662,6 +1042,194 @@ impl App {
         self.draw_footer(frame, footer_area);
         if self.edit_prompt.is_some() {
             self.draw_edit_prompt(frame);
+        } else if self.add_prompt.is_some() {
+            self.draw_add_prompt(frame);
+        }
+    }
+
+    fn draw_add_prompt(&self, frame: &mut Frame) {
+        let Some(prompt) = &self.add_prompt else {
+            return;
+        };
+
+        let area = frame.area();
+        match &prompt.step {
+            AddEntryStep::PickAccount { filter, selected } => {
+                let width = area.width.min(92);
+                let height = area.height.min(18);
+                let popup = Rect {
+                    x: area.x + (area.width.saturating_sub(width)) / 2,
+                    y: area.y + (area.height.saturating_sub(height)) / 2,
+                    width,
+                    height,
+                };
+                frame.render_widget(Clear, popup);
+
+                let matches = self.filtered_catalog_indices(filter);
+                let title = format!(
+                    " Add Entry from Catalog — {} ({}/{} matches) ",
+                    prompt.date.format("%Y-%m-%d"),
+                    matches.len(),
+                    self.catalog.len()
+                );
+                let outer = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(title);
+                let inner = outer.inner(popup);
+                frame.render_widget(outer, popup);
+
+                let [filter_area, list_area, hint_area] = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Min(3),
+                    Constraint::Length(1),
+                ])
+                .areas(inner);
+
+                let filter_line = Line::from(vec![
+                    Span::styled("Filter: ", Style::default().fg(Color::Yellow)),
+                    Span::raw(filter),
+                    Span::styled("_", Style::default().fg(Color::Yellow)),
+                ]);
+                frame.render_widget(Paragraph::new(filter_line), filter_area);
+
+                if matches.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new("No matching catalog accounts.")
+                            .style(Style::default().fg(Color::DarkGray)),
+                        list_area,
+                    );
+                } else {
+                    let header =
+                        Row::new(vec!["Bereich", "KSt", "Konto", "Unterkonto", "Beschreibung"])
+                            .style(
+                                Style::default()
+                                    .fg(Color::Yellow)
+                                    .add_modifier(Modifier::BOLD),
+                            );
+                    let rows: Vec<Row> = matches
+                        .iter()
+                        .map(|&idx| {
+                            let rec = &self.catalog[idx];
+                            Row::new(vec![
+                                Cell::from(rec.bereich.as_str()),
+                                Cell::from(rec.kostenstelle.as_str()),
+                                Cell::from(rec.kontenname.as_str()),
+                                Cell::from(rec.unterkonto.as_str()),
+                                Cell::from(rec.beschreibung.as_str()),
+                            ])
+                        })
+                        .collect();
+                    let widths = [
+                        Constraint::Percentage(18),
+                        Constraint::Length(10),
+                        Constraint::Percentage(20),
+                        Constraint::Percentage(24),
+                        Constraint::Min(15),
+                    ];
+                    let table = Table::new(rows, widths)
+                        .header(header)
+                        .row_highlight_style(
+                            Style::default()
+                                .bg(Color::DarkGray)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                        .highlight_symbol("> ");
+                    let mut state = TableState::default();
+                    state.select(Some((*selected).min(matches.len() - 1)));
+                    frame.render_stateful_widget(table, list_area, &mut state);
+                }
+
+                let hint = Line::from(vec![
+                    Span::styled("Type", Style::default().fg(Color::Yellow)),
+                    Span::raw(": Filter  "),
+                    Span::styled("↑/↓", Style::default().fg(Color::Yellow)),
+                    Span::raw(": Select  "),
+                    Span::styled("Enter", Style::default().fg(Color::Green)),
+                    Span::raw(": Choose  "),
+                    Span::styled("Esc", Style::default().fg(Color::Yellow)),
+                    Span::raw(": Cancel"),
+                ]);
+                frame.render_widget(Paragraph::new(hint), hint_area);
+            }
+            AddEntryStep::EnterDetails {
+                record,
+                duration,
+                comment,
+                editing_comment,
+                error,
+            } => {
+                let width = area.width.min(68);
+                let height = area.height.min(if error.is_some() { 9 } else { 8 });
+                let popup = Rect {
+                    x: area.x + (area.width.saturating_sub(width)) / 2,
+                    y: area.y + (area.height.saturating_sub(height)) / 2,
+                    width,
+                    height,
+                };
+                frame.render_widget(Clear, popup);
+
+                let dur_cursor = if !editing_comment { "_" } else { "" };
+                let com_cursor = if *editing_comment { "_" } else { "" };
+                let dur_style = if !editing_comment {
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                let com_style = if *editing_comment {
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+
+                let mut lines = vec![
+                    Line::from(vec![
+                        Span::styled("Account: ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!(
+                                "{} / {} / {} (KSt {})",
+                                record.bereich, record.kontenname, record.unterkonto, record.kostenstelle
+                            ),
+                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("Duration: ", dur_style),
+                        Span::raw(duration),
+                        Span::styled(dur_cursor, Style::default().fg(Color::Yellow)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("Comment:  ", com_style),
+                        Span::raw(comment),
+                        Span::styled(com_cursor, Style::default().fg(Color::Yellow)),
+                    ]),
+                    Line::from(Span::styled(
+                        "Duration examples: 30m, 1h 15m, 1:30, 45 (min)",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    Line::from(vec![
+                        Span::styled("Tab", Style::default().fg(Color::Yellow)),
+                        Span::raw(": Switch field  "),
+                        Span::styled("Enter", Style::default().fg(Color::Green)),
+                        Span::raw(": Next/Save  "),
+                        Span::styled("Esc", Style::default().fg(Color::Yellow)),
+                        Span::raw(": Back"),
+                    ]),
+                ];
+
+                if let Some(err) = error {
+                    lines.push(Line::from(Span::styled(
+                        err.clone(),
+                        Style::default().fg(Color::Red),
+                    )));
+                }
+
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(format!(" New Entry — {} ", prompt.date.format("%Y-%m-%d")));
+                frame.render_widget(Paragraph::new(lines).block(block), popup);
+            }
         }
     }
 
@@ -1149,6 +1717,8 @@ impl App {
             Span::raw(": Parse/Switch  "),
             Span::styled("e/c/+/-", Style::default().fg(Color::Yellow)),
             Span::raw(": Time/Note  "),
+            Span::styled("n", Style::default().fg(Color::Yellow)),
+            Span::raw(": New  "),
             Span::styled("a", Style::default().fg(Color::Yellow)),
             Span::raw(": Accounts  "),
             Span::styled("s", Style::default().fg(Color::Yellow)),
@@ -1568,6 +2138,111 @@ mod tests {
         });
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
+
+    #[test]
+    fn adds_entry_from_catalog_to_old_day() {
+        let dir = std::env::temp_dir().join("bender_tui_catalog_add_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let year_dir = dir.join("2025");
+        std::fs::create_dir_all(&year_dir).unwrap();
+        let file = year_dir.join("zeit-2025-05-10.xml");
+        std::fs::write(
+            &file,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE settings>
+<sctime>
+ <abteilung name="Planet Express">
+  <konto name="deliveries">
+   <unterkonto name="Space_Route_3026">
+    <eintrag nummer="0" sekunden="3600" abzurechnende_sekunden="3600" kommentar="old work"/>
+   </unterkonto>
+  </konto>
+ </abteilung>
+ <punchclock/>
+</sctime>"#,
+        )
+        .unwrap();
+
+        let cfg: Config = toml::from_str(
+            r#"
+[catalog]
+csv = '''
+Bereich;Kostenstelle;Kontenname;Verantwortlicher fuers Konto;stellvertretender Verantwortlicher fuers Konto;abgerechnet bis;keine Eintraege vor;Name des Unterkontos;Verantwortlicher fuers Unterkonto;stellvertretender Verantwortlicher fuers Unterkonto;TAV-Kategorie;Beschreibung
+Planet Express;4711;robot-bending;Fry;Leela;;;Girder_Bending_3026;Fry;;Intern;Girder bending work
+MomCorp;4712;slurm-corp;Farnsworth;Hermes;;;Slurm_Factory;Farnsworth;;Projekt;Slurm plant
+'''
+"#,
+        )
+        .unwrap();
+
+        let date = NaiveDate::from_ymd_opt(2025, 5, 10).unwrap();
+        let mut app = App::new(vec![(date, file.clone())], cfg, None, dir.clone());
+        assert_eq!(app.filtered_catalog_indices("4712").len(), 1);
+        assert_eq!(app.filtered_catalog_indices("girder").len(), 1);
+
+        app.open_add_prompt();
+        assert!(matches!(
+            app.add_prompt.as_ref().unwrap().step,
+            AddEntryStep::PickAccount { .. }
+        ));
+
+        // Filter to "4712" (MomCorp / slurm-corp / Slurm_Factory), choose it, enter 1h 30m + comment
+        for c in "4712".chars() {
+            app.handle_add_prompt_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
+        for c in "1h 30m".chars() {
+            app.handle_add_prompt_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
+        for c in "cluster setup".chars() {
+            app.handle_add_prompt_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
+
+        assert!(app.add_prompt.is_none());
+        let parsed = xml::parse_file(&file).unwrap();
+        assert_eq!(parsed.active_entries().len(), 2);
+        assert_eq!(parsed.total_seconds(), 3600 + 5400);
+        let added = parsed
+            .active_entries()
+            .into_iter()
+            .find(|e| e.unterkonto == "Slurm_Factory")
+            .unwrap();
+        assert_eq!(added.abteilung, "MomCorp");
+        assert_eq!(added.konto, "slurm-corp");
+        assert_eq!(added.sekunden, 5400);
+        assert_eq!(added.kommentar, Some("cluster setup"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_add_prompt_steps_without_panicking() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let cfg: Config = toml::from_str(
+            r#"
+[catalog]
+csv = '''
+Bereich;Kostenstelle;Kontenname;Verantwortlicher fuers Konto;stellvertretender Verantwortlicher fuers Konto;abgerechnet bis;keine Eintraege vor;Name des Unterkontos;Verantwortlicher fuers Unterkonto;stellvertretender Verantwortlicher fuers Unterkonto;TAV-Kategorie;Beschreibung
+Planet Express;4711;robot-bending;Fry;Leela;;;Girder_Bending_3026;Fry;;Intern;Girder bending
+'''
+"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(sample_days(), cfg, None, PathBuf::from("/tmp/bender_unused"));
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        app.open_add_prompt();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+
+        app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
         terminal.draw(|frame| app.draw(frame)).unwrap();
     }
 }
