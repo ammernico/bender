@@ -65,6 +65,7 @@ enum AddEntryStep {
 }
 
 struct AddEntryPrompt {
+    temp_account: bool,
     date: NaiveDate,
     path: PathBuf,
     step: AddEntryStep,
@@ -86,6 +87,7 @@ pub struct App {
     days: Vec<(NaiveDate, PathBuf)>,
     cache: HashMap<NaiveDate, Result<SctimeFile, String>>,
     config: Config,
+    configured_account_count: usize,
     config_path: Option<PathBuf>,
     catalog: Vec<CsvAccountRecord>,
     sctime_dir: PathBuf,
@@ -122,11 +124,13 @@ impl App {
         }
 
         let catalog = config.catalog_records().unwrap_or_default();
+        let configured_account_count = config.accounts.len();
 
         let mut app = Self {
             days,
             cache: HashMap::new(),
             config,
+            configured_account_count,
             config_path,
             catalog,
             sctime_dir: sctime_dir.clone(),
@@ -195,7 +199,7 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right => self.next_period(),
             KeyCode::Char('a') => self.focus = Focus::Accounts,
             KeyCode::Char('s') => self.open_save_prompt(),
-            KeyCode::Char('n') => self.open_add_prompt(),
+            KeyCode::Char('n') => self.open_add_prompt(self.focus == Focus::Accounts),
             KeyCode::Char('e') => self.open_edit_prompt(EditMode::Time),
             KeyCode::Char('c') => {
                 if self.focus == Focus::Accounts {
@@ -261,7 +265,7 @@ impl App {
         }
     }
 
-    fn open_add_prompt(&mut self) {
+    fn open_add_prompt(&mut self, temp_account: bool) {
         if self.catalog.is_empty() {
             self.status_message = Some((
                 "No catalog entries in config.toml ([catalog].csv is empty)".to_string(),
@@ -277,6 +281,7 @@ impl App {
                 (d, tracker::resolve_day_xml_path(&self.sctime_dir, d))
             });
         self.add_prompt = Some(AddEntryPrompt {
+            temp_account,
             date,
             path,
             step: AddEntryStep::PickAccount {
@@ -364,16 +369,31 @@ impl App {
                     }
                 }
                 KeyCode::Enter => {
-                    let (filter, selected) = match &self.add_prompt.as_ref().unwrap().step {
-                        AddEntryStep::PickAccount { filter, selected } => {
-                            (filter.clone(), *selected)
+                    let (temp_account, filter, selected) = {
+                        let p = self.add_prompt.as_ref().unwrap();
+                        match &p.step {
+                            AddEntryStep::PickAccount { filter, selected } => {
+                                (p.temp_account, filter.clone(), *selected)
+                            }
+                            _ => unreachable!(),
                         }
-                        _ => unreachable!(),
                     };
                     let matches = self.filtered_catalog_indices(&filter);
                     if let Some(&cat_idx) = matches.get(selected) {
                         let record = self.catalog[cat_idx].clone();
-                        if let Some(p) = &mut self.add_prompt {
+                        if temp_account {
+                            let acc = record.to_account_config();
+                            let name = acc.display_name().to_string();
+                            self.config.accounts.push(acc);
+                            let new_idx = self.config.accounts.len() - 1;
+                            self.accounts_state.select(Some(new_idx));
+                            self.focus = Focus::Accounts;
+                            self.add_prompt = None;
+                            self.status_message = Some((
+                                format!("Added temporary account '* {name}' (in memory only)"),
+                                false,
+                            ));
+                        } else if let Some(p) = &mut self.add_prompt {
                             p.step = AddEntryStep::EnterDetails {
                                 record,
                                 duration: String::new(),
@@ -525,6 +545,7 @@ impl App {
                     comment,
                     ..
                 },
+            ..
         }) = &self.add_prompt
         else {
             return;
@@ -1252,12 +1273,20 @@ impl App {
                 frame.render_widget(Clear, popup);
 
                 let matches = self.filtered_catalog_indices(filter);
-                let title = format!(
-                    " Add Entry from Catalog — {} ({}/{} matches) ",
-                    prompt.date.format("%Y-%m-%d"),
-                    matches.len(),
-                    self.catalog.len()
-                );
+                let title = if prompt.temp_account {
+                    format!(
+                        " Add Temporary Account from Catalog ({}/{} matches) ",
+                        matches.len(),
+                        self.catalog.len()
+                    )
+                } else {
+                    format!(
+                        " Add Entry from Catalog — {} ({}/{} matches) ",
+                        prompt.date.format("%Y-%m-%d"),
+                        matches.len(),
+                        self.catalog.len()
+                    )
+                };
                 let outer = Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Yellow))
@@ -1613,9 +1642,15 @@ impl App {
                     acc.kommentar.as_deref().unwrap_or_default()
                 };
 
+                let account_label = if idx >= self.configured_account_count {
+                    format!("* {}", acc.display_name())
+                } else {
+                    acc.display_name().to_string()
+                };
+
                 Row::new(vec![
                     Cell::from((idx + 1).to_string()),
-                    Cell::from(acc.display_name().to_string()),
+                    Cell::from(account_label),
                     Cell::from(acc.abteilung.clone()),
                     Cell::from(acc.konto.clone()),
                     Cell::from(acc.unterkonto.clone()),
@@ -2398,7 +2433,7 @@ MomCorp;4712;slurm-corp;Farnsworth;Hermes;;;Slurm_Factory;Farnsworth;;Projekt;Sl
         assert_eq!(app.filtered_catalog_indices("4712").len(), 1);
         assert_eq!(app.filtered_catalog_indices("girder").len(), 1);
 
-        app.open_add_prompt();
+        app.open_add_prompt(false);
         assert!(matches!(
             app.add_prompt.as_ref().unwrap().step,
             AddEntryStep::PickAccount { .. }
@@ -2455,7 +2490,7 @@ Planet Express;4711;robot-bending;Fry;Leela;;;Girder_Bending_3026;Fry;;Intern;Gi
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        app.open_add_prompt();
+        app.open_add_prompt(false);
         terminal.draw(|frame| app.draw(frame)).unwrap();
 
         app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
@@ -2539,5 +2574,43 @@ kommentar = "default note"
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
+
+    #[test]
+    fn adds_temporary_account_from_catalog_in_memory_and_tracks_it() {
+        let cfg: Config = toml::from_str(
+            r#"
+[[accounts]]
+name = "Bending"
+abteilung = "Planet Express"
+konto = "robot-bending"
+unterkonto = "Girder_Bending_3026"
+
+[catalog]
+csv = '''
+Bereich;Kostenstelle;Kontenname;Verantwortlicher fuers Konto;stellvertretender Verantwortlicher fuers Konto;abgerechnet bis;keine Eintraege vor;Name des Unterkontos;Verantwortlicher fuers Unterkonto;stellvertretender Verantwortlicher fuers Unterkonto;TAV-Kategorie;Beschreibung
+MomCorp;4712;slurm-corp;Farnsworth;Hermes;;;Slurm_Factory;Farnsworth;;Projekt;Slurm plant
+'''
+"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(Vec::new(), cfg, None, PathBuf::from("/tmp/bender_unused"));
+        assert_eq!(app.configured_account_count, 1);
+        assert_eq!(app.config.accounts.len(), 1);
+
+        app.focus = Focus::Accounts;
+        app.open_add_prompt(true);
+        app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
+
+        assert!(app.add_prompt.is_none());
+        assert_eq!(app.configured_account_count, 1);
+        assert_eq!(app.config.accounts.len(), 2);
+        assert_eq!(app.accounts_state.selected(), Some(1));
+        assert_eq!(app.config.accounts[1].unterkonto, "Slurm_Factory");
+
+        app.toggle_selected_account();
+        assert_eq!(app.tracker.active().unwrap().account_index, 1);
+        assert_eq!(app.tracker.active().unwrap().account.unterkonto, "SP781-HPC");
     }
 }
