@@ -41,6 +41,12 @@ impl Tracker {
         self.active.as_ref()
     }
 
+    pub fn set_active_comment(&mut self, comment: Option<String>) {
+        if let Some(session) = self.active.as_mut() {
+            session.account.kommentar = comment;
+        }
+    }
+
     pub fn elapsed_seconds(&self, now: DateTime<Utc>) -> i64 {
         self.active
             .as_ref()

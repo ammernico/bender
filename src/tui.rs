@@ -70,6 +70,18 @@ struct AddEntryPrompt {
     step: AddEntryStep,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionCommentKind {
+    SaveActive,
+    Account { account_index: usize },
+}
+
+struct SessionCommentPrompt {
+    kind: SessionCommentKind,
+    account_label: String,
+    input: String,
+}
+
 pub struct App {
     days: Vec<(NaiveDate, PathBuf)>,
     cache: HashMap<NaiveDate, Result<SctimeFile, String>>,
@@ -86,6 +98,7 @@ pub struct App {
     accounts_state: TableState,
     edit_prompt: Option<EditPrompt>,
     add_prompt: Option<AddEntryPrompt>,
+    session_comment_prompt: Option<SessionCommentPrompt>,
     status_message: Option<(String, bool)>,
     should_quit: bool,
 }
@@ -126,6 +139,7 @@ impl App {
             accounts_state,
             edit_prompt: None,
             add_prompt: None,
+            session_comment_prompt: None,
             status_message: None,
             should_quit: false,
         };
@@ -167,6 +181,10 @@ impl App {
             self.handle_add_prompt_key(key);
             return;
         }
+        if self.session_comment_prompt.is_some() {
+            self.handle_session_comment_key(key);
+            return;
+        }
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.request_quit(),
@@ -176,10 +194,16 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left => self.prev_period(),
             KeyCode::Char('l') | KeyCode::Right => self.next_period(),
             KeyCode::Char('a') => self.focus = Focus::Accounts,
-            KeyCode::Char('s') => self.save_tracking(),
+            KeyCode::Char('s') => self.open_save_prompt(),
             KeyCode::Char('n') => self.open_add_prompt(),
             KeyCode::Char('e') => self.open_edit_prompt(EditMode::Time),
-            KeyCode::Char('c') => self.open_edit_prompt(EditMode::Comment),
+            KeyCode::Char('c') => {
+                if self.focus == Focus::Accounts {
+                    self.open_account_comment_prompt();
+                } else {
+                    self.open_edit_prompt(EditMode::Comment);
+                }
+            }
             KeyCode::Char('+') | KeyCode::Char('=') if self.focus == Focus::Entries => {
                 self.nudge_selected_entry(QUICK_NUDGE_SECONDS);
             }
@@ -781,19 +805,119 @@ impl App {
         }
     }
 
-    fn save_tracking(&mut self) {
-        if self.tracker.active().is_none() {
+    fn open_save_prompt(&mut self) {
+        let Some(active) = self.tracker.active() else {
             self.status_message = Some(("No active session to save".to_string(), false));
             return;
-        }
-        match self.tracker.save(Utc::now()) {
-            Ok(Some(report)) => self.apply_flush_report(report),
-            Ok(None) => {
-                self.status_message =
-                    Some(("Nothing new to save (<1s elapsed)".to_string(), false));
+        };
+        let label = format!(
+            "{} ({} / {} / {})",
+            active.account.display_name(),
+            active.account.abteilung,
+            active.account.konto,
+            active.account.unterkonto
+        );
+        let input = active.account.kommentar.clone().unwrap_or_default();
+        self.session_comment_prompt = Some(SessionCommentPrompt {
+            kind: SessionCommentKind::SaveActive,
+            account_label: label,
+            input,
+        });
+    }
+
+    fn open_account_comment_prompt(&mut self) {
+        let Some(idx) = self.accounts_state.selected() else {
+            self.status_message = Some(("Select an account to edit its comment".to_string(), false));
+            return;
+        };
+        let Some(acc) = self.config.accounts.get(idx) else {
+            return;
+        };
+        let label = format!(
+            "{} ({} / {} / {})",
+            acc.display_name(),
+            acc.abteilung,
+            acc.konto,
+            acc.unterkonto
+        );
+        let input = self
+            .tracker
+            .active()
+            .filter(|s| s.account_index == idx)
+            .and_then(|s| s.account.kommentar.clone())
+            .or_else(|| acc.kommentar.clone())
+            .unwrap_or_default();
+        self.session_comment_prompt = Some(SessionCommentPrompt {
+            kind: SessionCommentKind::Account { account_index: idx },
+            account_label: label,
+            input,
+        });
+    }
+
+    fn handle_session_comment_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.session_comment_prompt = None;
             }
-            Err(err) => {
-                self.status_message = Some((format!("Failed to save XML: {err:#}"), true));
+            KeyCode::Enter => {
+                self.submit_session_comment_prompt(Utc::now());
+            }
+            KeyCode::Backspace => {
+                if let Some(prompt) = &mut self.session_comment_prompt {
+                    prompt.input.pop();
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(prompt) = &mut self.session_comment_prompt {
+                    prompt.input.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_session_comment_prompt(&mut self, now: chrono::DateTime<Utc>) {
+        let Some(prompt) = self.session_comment_prompt.take() else {
+            return;
+        };
+        let trimmed = prompt.input.trim().to_string();
+        let comment = (!trimmed.is_empty()).then_some(trimmed);
+
+        match prompt.kind {
+            SessionCommentKind::SaveActive => {
+                if let Some(active) = self.tracker.active() {
+                    let idx = active.account_index;
+                    if let Some(acc) = self.config.accounts.get_mut(idx) {
+                        acc.kommentar = comment.clone();
+                    }
+                }
+                self.tracker.set_active_comment(comment);
+                match self.tracker.save(now) {
+                    Ok(Some(report)) => self.apply_flush_report(report),
+                    Ok(None) => {
+                        self.status_message = Some((
+                            "Updated session comment (<1s elapsed, nothing written)".to_string(),
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_message = Some((format!("Failed to save XML: {err:#}"), true));
+                    }
+                }
+            }
+            SessionCommentKind::Account { account_index } => {
+                if let Some(acc) = self.config.accounts.get_mut(account_index) {
+                    acc.kommentar = comment.clone();
+                    let name = acc.display_name().to_string();
+                    if self
+                        .tracker
+                        .active()
+                        .is_some_and(|s| s.account_index == account_index)
+                    {
+                        self.tracker.set_active_comment(comment);
+                    }
+                    self.status_message = Some((format!("Updated comment for '{name}'"), false));
+                }
             }
         }
     }
@@ -1044,7 +1168,69 @@ impl App {
             self.draw_edit_prompt(frame);
         } else if self.add_prompt.is_some() {
             self.draw_add_prompt(frame);
+        } else if self.session_comment_prompt.is_some() {
+            self.draw_session_comment_prompt(frame);
         }
+    }
+
+    fn draw_session_comment_prompt(&self, frame: &mut Frame) {
+        let Some(prompt) = &self.session_comment_prompt else {
+            return;
+        };
+
+        let area = frame.area();
+        let width = area.width.min(68);
+        let height = area.height.min(7);
+        let popup = Rect {
+            x: area.x + (area.width.saturating_sub(width)) / 2,
+            y: area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, popup);
+
+        let (title, hint, confirm_label) = match prompt.kind {
+            SessionCommentKind::SaveActive => (
+                " Save Active Session ",
+                "Edit the comment before saving (or leave blank to clear)",
+                "Save",
+            ),
+            SessionCommentKind::Account { .. } => (
+                " Set Account Comment ",
+                "Used when saving, switching, or exiting (not saved to config.toml)",
+                "Apply",
+            ),
+        };
+
+        let lines = vec![
+            Line::from(vec![
+                Span::styled("Account: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    prompt.account_label.as_str(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Comment: ", Style::default().fg(Color::Yellow)),
+                Span::raw(&prompt.input),
+                Span::styled("_", Style::default().fg(Color::Yellow)),
+            ]),
+            Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+            Line::from(vec![
+                Span::styled("Enter", Style::default().fg(Color::Green)),
+                Span::raw(format!(": {confirm_label}   ")),
+                Span::styled("Esc", Style::default().fg(Color::Yellow)),
+                Span::raw(": Cancel"),
+            ]),
+        ];
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow))
+            .title(title);
+        frame.render_widget(Paragraph::new(lines).block(block), popup);
     }
 
     fn draw_add_prompt(&self, frame: &mut Frame) {
@@ -1320,6 +1506,17 @@ impl App {
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             ));
+            if let Some(comment) = session
+                .account
+                .kommentar
+                .as_deref()
+                .filter(|c| !c.is_empty())
+            {
+                spans.push(Span::styled(
+                    format!(" [{comment}]"),
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
             spans.push(Span::raw(format!(
                 "  |  started {}  |  elapsed {}",
                 started_local.format("%H:%M:%S"),
@@ -1371,12 +1568,20 @@ impl App {
             return;
         }
 
-        let header = Row::new(vec!["#", "Account", "Abteilung", "Konto", "Unterkonto", "Status"])
-            .style(
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            );
+        let header = Row::new(vec![
+            "#",
+            "Account",
+            "Abteilung",
+            "Konto",
+            "Unterkonto",
+            "Kommentar",
+            "Status",
+        ])
+        .style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
 
         let now = Utc::now();
         let active_idx = self.tracker.active().map(|s| s.account_index);
@@ -1399,12 +1604,22 @@ impl App {
                     ("idle".to_string(), Style::default().fg(Color::DarkGray))
                 };
 
+                let comment = if active_idx == Some(idx) {
+                    self.tracker
+                        .active()
+                        .and_then(|s| s.account.kommentar.as_deref())
+                        .unwrap_or_default()
+                } else {
+                    acc.kommentar.as_deref().unwrap_or_default()
+                };
+
                 Row::new(vec![
                     Cell::from((idx + 1).to_string()),
                     Cell::from(acc.display_name().to_string()),
                     Cell::from(acc.abteilung.clone()),
                     Cell::from(acc.konto.clone()),
                     Cell::from(acc.unterkonto.clone()),
+                    Cell::from(comment.to_string()),
                     Cell::from(status).style(status_style),
                 ])
             })
@@ -1412,11 +1627,12 @@ impl App {
 
         let widths = [
             Constraint::Length(3),
-            Constraint::Percentage(18),
-            Constraint::Percentage(18),
-            Constraint::Percentage(18),
-            Constraint::Percentage(24),
-            Constraint::Min(16),
+            Constraint::Percentage(14),
+            Constraint::Percentage(15),
+            Constraint::Percentage(15),
+            Constraint::Percentage(20),
+            Constraint::Percentage(20),
+            Constraint::Min(15),
         ];
 
         let table = Table::new(rows, widths)
@@ -2243,6 +2459,85 @@ Planet Express;4711;robot-bending;Fry;Leela;;;Girder_Bending_3026;Fry;;Intern;Gi
         terminal.draw(|frame| app.draw(frame)).unwrap();
 
         app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+    }
+
+    #[test]
+    fn edits_comment_before_saving_active_session() {
+        use chrono::DateTime;
+
+        let dir = std::env::temp_dir().join("bender_tui_save_comment_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg: Config = toml::from_str(
+            r#"
+[[accounts]]
+name = "Bending"
+abteilung = "Planet Express"
+konto = "robot-bending"
+unterkonto = "Girder_Bending_3026"
+kommentar = "default note"
+"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(Vec::new(), cfg, None, dir.clone());
+        let t0 = DateTime::parse_from_rfc3339("2026-12-22T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + Duration::seconds(1200);
+
+        let acc = app.config.accounts[0].clone();
+        app.tracker.toggle_or_switch(0, acc, t0).unwrap();
+
+        app.open_save_prompt();
+        assert_eq!(
+            app.session_comment_prompt.as_ref().unwrap().input,
+            "default note"
+        );
+        if let Some(p) = &mut app.session_comment_prompt {
+            p.input = "implemented comment prompt".to_string();
+        }
+        app.submit_session_comment_prompt(t1);
+
+        assert!(app.session_comment_prompt.is_none());
+        assert!(app.tracker.active().is_some());
+        assert_eq!(
+            app.tracker.active().unwrap().account.kommentar.as_deref(),
+            Some("implemented comment prompt")
+        );
+        assert_eq!(
+            app.config.accounts[0].kommentar.as_deref(),
+            Some("implemented comment prompt")
+        );
+
+        let local_date = t0.with_timezone(&Local).date_naive();
+        let path = tracker::resolve_day_xml_path(&dir, local_date);
+        let parsed = xml::parse_file(&path).unwrap();
+        assert_eq!(parsed.total_seconds(), 1200);
+        assert_eq!(
+            parsed.active_entries()[0].kommentar,
+            Some("implemented comment prompt")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_session_comment_prompt_without_panicking() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = test_app(sample_days());
+        app.session_comment_prompt = Some(SessionCommentPrompt {
+            kind: SessionCommentKind::SaveActive,
+            account_label: "Bending (Planet Express / robot-bending / Girder_Bending_3026)"
+                .to_string(),
+            input: "working on tests".to_string(),
+        });
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
     }
 }

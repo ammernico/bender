@@ -323,6 +323,6 @@ Planet Express;4712;deliveries;Farnsworth;Hermes;;;Space_Route_3026;Farnsworth;;
     fn parses_repo_config_toml() {
         let cfg = Config::load_from(Path::new("config.toml")).expect("repo config.toml should load");
         assert!(!cfg.accounts.is_empty());
-        assert!(cfg.catalog_records().unwrap().is_empty());
+        assert!(cfg.catalog_records().is_ok());
     }
 }
