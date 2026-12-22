@@ -31,7 +31,14 @@ enum Focus {
     Accounts,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditMode {
+    Time,
+    Comment,
+}
+
 struct EditPrompt {
+    mode: EditMode,
     date: NaiveDate,
     path: PathBuf,
     abteilung: String,
@@ -138,7 +145,8 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right => self.next_period(),
             KeyCode::Char('a') => self.focus = Focus::Accounts,
             KeyCode::Char('s') => self.stop_tracking(),
-            KeyCode::Char('e') => self.open_edit_prompt(),
+            KeyCode::Char('e') => self.open_edit_prompt(EditMode::Time),
+            KeyCode::Char('c') => self.open_edit_prompt(EditMode::Comment),
             KeyCode::Char('+') | KeyCode::Char('=') if self.focus == Focus::Entries => {
                 self.nudge_selected_entry(QUICK_NUDGE_SECONDS);
             }
@@ -205,6 +213,7 @@ impl App {
         let active = file.active_entries();
         let entry = active.get(row_idx)?;
         Some(EditPrompt {
+            mode: EditMode::Time,
             date,
             path,
             abteilung: entry.abteilung.to_string(),
@@ -217,14 +226,18 @@ impl App {
         })
     }
 
-    fn open_edit_prompt(&mut self) {
-        let Some(prompt) = self.selected_entry_prompt() else {
+    fn open_edit_prompt(&mut self, mode: EditMode) {
+        let Some(mut prompt) = self.selected_entry_prompt() else {
             self.status_message = Some((
                 "Select a parsed day with an entry to edit".to_string(),
                 false,
             ));
             return;
         };
+        prompt.mode = mode;
+        if mode == EditMode::Comment {
+            prompt.input = prompt.kommentar.clone().unwrap_or_default();
+        }
         self.focus = Focus::Entries;
         self.edit_prompt = Some(prompt);
     }
@@ -233,18 +246,75 @@ impl App {
         let Some(prompt) = &self.edit_prompt else {
             return;
         };
-        let delta = match parse_duration_delta(&prompt.input) {
-            Ok(secs) => secs,
-            Err(msg) => {
-                if let Some(p) = &mut self.edit_prompt {
-                    p.error = Some(msg);
-                }
-                return;
+        match prompt.mode {
+            EditMode::Time => {
+                let delta = match parse_duration_delta(&prompt.input) {
+                    Ok(secs) => secs,
+                    Err(msg) => {
+                        if let Some(p) = &mut self.edit_prompt {
+                            p.error = Some(msg);
+                        }
+                        return;
+                    }
+                };
+                let target = prompt_to_owned_data(prompt);
+                self.edit_prompt = None;
+                self.apply_entry_delta(target, delta);
             }
+            EditMode::Comment => {
+                let comment = prompt.input.clone();
+                let target = prompt_to_owned_data(prompt);
+                self.edit_prompt = None;
+                self.apply_entry_comment(target, &comment);
+            }
+        }
+    }
+
+    fn apply_entry_comment(&mut self, data: EditPrompt, comment: &str) {
+        let target = EntryTarget {
+            abteilung: &data.abteilung,
+            konto: &data.konto,
+            unterkonto: &data.unterkonto,
+            nummer: Some(data.nummer),
+            kommentar: data.kommentar.as_deref(),
         };
-        let target = prompt_to_owned_data(prompt);
-        self.edit_prompt = None;
-        self.apply_entry_delta(target, delta);
+        match xml::update_entry_comment(&data.path, &target, comment, Utc::now()) {
+            Ok(()) => {
+                let prev_row = self.entries_state.selected().unwrap_or(0);
+                let parsed = xml::parse_file(&data.path).map_err(|e| format!("{e:#}"));
+                let new_len = match &parsed {
+                    Ok(file) => file.active_entries().len(),
+                    Err(_) => 0,
+                };
+                self.cache.insert(data.date, parsed);
+                self.entries_state.select(if new_len == 0 {
+                    None
+                } else {
+                    Some(prev_row.min(new_len - 1))
+                });
+
+                let file_name = data
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("XML");
+                let action = if comment.trim().is_empty() {
+                    "Cleared comment"
+                } else {
+                    "Updated comment"
+                };
+                self.status_message = Some((
+                    format!(
+                        "{action} for '{} #{}' in {file_name}",
+                        data.unterkonto, data.nummer,
+                    ),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.status_message = Some((format!("Failed to edit comment: {err:#}"), true));
+            }
+        }
     }
 
     fn nudge_selected_entry(&mut self, delta_seconds: i64) {
@@ -610,23 +680,36 @@ impl App {
 
         frame.render_widget(Clear, popup);
 
+        let (label, hint, title) = match prompt.mode {
+            EditMode::Time => (
+                "Delta: ",
+                "Examples: +15m, -30m, +1h 20m, -1:00, +45s, 15 (min)",
+                format!(" Edit Time — {} ", prompt.date.format("%Y-%m-%d")),
+            ),
+            EditMode::Comment => (
+                "Comment: ",
+                "Leave empty and press Enter to clear the comment",
+                format!(" Edit Comment — {} ", prompt.date.format("%Y-%m-%d")),
+            ),
+        };
+
         let mut lines = vec![
             Line::from(vec![
                 Span::styled("Entry: ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!("{} / {} / {}", prompt.abteilung, prompt.konto, prompt.unterkonto),
+                    format!(
+                        "{} / {} / {} (#{})",
+                        prompt.abteilung, prompt.konto, prompt.unterkonto, prompt.nummer
+                    ),
                     Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Delta: ", Style::default().fg(Color::Yellow)),
+                Span::styled(label, Style::default().fg(Color::Yellow)),
                 Span::raw(&prompt.input),
                 Span::styled("_", Style::default().fg(Color::Yellow)),
             ]),
-            Line::from(Span::styled(
-                "Examples: +15m, -30m, +1h 20m, -1:00, +45s, 15 (min)",
-                Style::default().fg(Color::DarkGray),
-            )),
+            Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
             Line::from(vec![
                 Span::styled("Enter", Style::default().fg(Color::Green)),
                 Span::raw(": Apply   "),
@@ -645,7 +728,7 @@ impl App {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Yellow))
-            .title(format!(" Edit Time — {} ", prompt.date.format("%Y-%m-%d")));
+            .title(title);
         frame.render_widget(Paragraph::new(lines).block(block), popup);
     }
 
@@ -998,6 +1081,7 @@ impl App {
                 }
 
                 let header = Row::new(vec![
+                    "#",
                     "Abteilung",
                     "Konto",
                     "Unterkonto",
@@ -1015,6 +1099,7 @@ impl App {
                     .iter()
                     .map(|entry| {
                         Row::new(vec![
+                            Cell::from(entry.nummer.to_string()),
                             Cell::from(entry.abteilung.to_string()),
                             Cell::from(entry.konto.to_string()),
                             Cell::from(entry.unterkonto.to_string()),
@@ -1026,9 +1111,10 @@ impl App {
                     .collect();
 
                 let widths = [
-                    Constraint::Percentage(18),
-                    Constraint::Percentage(18),
-                    Constraint::Percentage(20),
+                    Constraint::Length(3),
+                    Constraint::Percentage(17),
+                    Constraint::Percentage(17),
+                    Constraint::Percentage(19),
                     Constraint::Length(10),
                     Constraint::Length(10),
                     Constraint::Min(20),
@@ -1059,8 +1145,8 @@ impl App {
             Span::raw(": Move  "),
             Span::styled("Enter", Style::default().fg(Color::Yellow)),
             Span::raw(": Parse/Switch  "),
-            Span::styled("e/+/-", Style::default().fg(Color::Yellow)),
-            Span::raw(": Edit  "),
+            Span::styled("e/c/+/-", Style::default().fg(Color::Yellow)),
+            Span::raw(": Time/Note  "),
             Span::styled("a", Style::default().fg(Color::Yellow)),
             Span::raw(": Accounts  "),
             Span::styled("s", Style::default().fg(Color::Yellow)),
@@ -1133,6 +1219,7 @@ pub fn format_hms(seconds: i64) -> String {
 
 fn prompt_to_owned_data(prompt: &EditPrompt) -> EditPrompt {
     EditPrompt {
+        mode: prompt.mode,
         date: prompt.date,
         path: prompt.path.clone(),
         abteilung: prompt.abteilung.clone(),
@@ -1396,7 +1483,7 @@ mod tests {
         assert_eq!(parsed.total_seconds(), 4500);
         assert_eq!(app.cache.get(&date).unwrap().as_ref().unwrap().total_seconds(), 4500);
 
-        app.open_edit_prompt();
+        app.open_edit_prompt(EditMode::Time);
         assert!(app.edit_prompt.is_some());
         if let Some(p) = &mut app.edit_prompt {
             p.input = "-1h".to_string();
@@ -1411,20 +1498,70 @@ mod tests {
     }
 
     #[test]
+    fn edits_comment_of_second_entry_for_same_account() {
+        let dir = std::env::temp_dir().join("bender_tui_comment_edit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("zeit-2026-12-22.xml");
+        std::fs::write(
+            &file,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<sctime>
+ <abteilung name="A">
+  <konto name="K">
+   <unterkonto name="U">
+    <eintrag nummer="0" sekunden="3600" abzurechnende_sekunden="3600" kommentar="morning"/>
+    <eintrag nummer="1" sekunden="1800" abzurechnende_sekunden="1800" kommentar="afternoon"/>
+   </unterkonto>
+  </konto>
+ </abteilung>
+</sctime>"#,
+        )
+        .unwrap();
+
+        let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let mut app = test_app(vec![(date, file.clone())]);
+        app.parse_selected(false);
+        app.entries_state.select(Some(1));
+
+        app.open_edit_prompt(EditMode::Comment);
+        assert_eq!(
+            app.edit_prompt.as_ref().unwrap().input,
+            "afternoon"
+        );
+        if let Some(p) = &mut app.edit_prompt {
+            p.input = "pair programming".to_string();
+        }
+        app.submit_edit_prompt();
+
+        let parsed = xml::parse_file(&file).unwrap();
+        let entries = parsed.active_entries();
+        assert_eq!(entries[0].kommentar, Some("morning"));
+        assert_eq!(entries[1].kommentar, Some("pair programming"));
+        assert_eq!(
+            app.cache.get(&date).unwrap().as_ref().unwrap().active_entries()[1].kommentar,
+            Some("pair programming")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn renders_edit_prompt_without_panicking() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
         let mut app = test_app(sample_days());
         app.edit_prompt = Some(EditPrompt {
+            mode: EditMode::Comment,
             date: NaiveDate::from_ymd_opt(2026, 11, 18).unwrap(),
             path: PathBuf::from("/tmp/zeit-2026-11-18.xml"),
-            abteilung: "CAT Services".to_string(),
-            konto: "CAT_Ride".to_string(),
-            unterkonto: "Auswertung_2026".to_string(),
-            nummer: 0,
+            abteilung: "Planet Express".to_string(),
+            konto: "deliveries".to_string(),
+            unterkonto: "Space_Route_3026".to_string(),
+            nummer: 1,
             kommentar: Some("work".to_string()),
-            input: "+15m".to_string(),
+            input: "updated note".to_string(),
             error: Some("sample error".to_string()),
         });
         let backend = TestBackend::new(100, 30);

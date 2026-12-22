@@ -176,7 +176,15 @@ pub fn add_entry_seconds(
     delta_seconds: i64,
     saved_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    write_entry_seconds_impl(path, target, delta_seconds, saved_at, false)
+    write_entry_update_impl(
+        path,
+        target,
+        EntryUpdate::AddSeconds {
+            delta_seconds,
+            clamp_zero: false,
+        },
+        saved_at,
+    )
 }
 
 /// Add or subtract `delta_seconds` on an existing target entry in `path`.
@@ -187,29 +195,59 @@ pub fn adjust_entry_seconds(
     delta_seconds: i64,
     saved_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    write_entry_seconds_impl(path, target, delta_seconds, saved_at, true)
+    write_entry_update_impl(
+        path,
+        target,
+        EntryUpdate::AddSeconds {
+            delta_seconds,
+            clamp_zero: true,
+        },
+        saved_at,
+    )
 }
 
-fn write_entry_seconds_impl(
+/// Update the `kommentar` attribute on an existing target entry in `path`.
+/// An empty/whitespace-only comment removes the attribute.
+pub fn update_entry_comment(
     path: &Path,
     target: &EntryTarget<'_>,
-    delta_seconds: i64,
+    comment: &str,
     saved_at: DateTime<Utc>,
-    clamp_zero: bool,
+) -> anyhow::Result<()> {
+    write_entry_update_impl(path, target, EntryUpdate::SetComment { comment }, saved_at)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EntryUpdate<'a> {
+    AddSeconds {
+        delta_seconds: i64,
+        clamp_zero: bool,
+    },
+    SetComment {
+        comment: &'a str,
+    },
+}
+
+fn write_entry_update_impl(
+    path: &Path,
+    target: &EntryTarget<'_>,
+    update: EntryUpdate<'_>,
+    saved_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
     let saved_at_str = saved_at.to_rfc3339_opts(SecondsFormat::Secs, true);
     let existing = if path.exists() {
         fs::read_to_string(path)
             .with_context(|| format!("failed to read XML file '{}'", path.display()))?
+    } else if matches!(update, EntryUpdate::SetComment { .. }) {
+        anyhow::bail!("cannot edit comment: XML file '{}' does not exist", path.display());
     } else {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE settings>\n<!--{BENDER_XML_COMMENT}-->\n<sctime date=\"{saved_at_str}\">\n <general>\n  <aktives_konto abteilung=\"\" index=\"0\" konto=\"\" unterkonto=\"\"/>\n </general>\n <punchclock/>\n</sctime>\n"
         )
     };
 
-    let updated =
-        update_xml_seconds_impl(&existing, target, delta_seconds, &saved_at_str, clamp_zero)
-            .with_context(|| format!("failed to update XML file '{}'", path.display()))?;
+    let updated = update_xml_impl(&existing, target, update, &saved_at_str)
+        .with_context(|| format!("failed to update XML file '{}'", path.display()))?;
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -242,7 +280,15 @@ pub fn update_xml_add_seconds(
     delta_seconds: i64,
     saved_at_rfc3339: &str,
 ) -> anyhow::Result<String> {
-    update_xml_seconds_impl(xml, target, delta_seconds, saved_at_rfc3339, false)
+    update_xml_impl(
+        xml,
+        target,
+        EntryUpdate::AddSeconds {
+            delta_seconds,
+            clamp_zero: false,
+        },
+        saved_at_rfc3339,
+    )
 }
 
 /// Pure XML rewrite that adds/subtracts `delta_seconds`, clamping at `0` when
@@ -254,7 +300,32 @@ pub fn update_xml_adjust_seconds(
     delta_seconds: i64,
     saved_at_rfc3339: &str,
 ) -> anyhow::Result<String> {
-    update_xml_seconds_impl(xml, target, delta_seconds, saved_at_rfc3339, true)
+    update_xml_impl(
+        xml,
+        target,
+        EntryUpdate::AddSeconds {
+            delta_seconds,
+            clamp_zero: true,
+        },
+        saved_at_rfc3339,
+    )
+}
+
+/// Pure XML rewrite that updates (or clears if blank) `kommentar` on an existing
+/// `<eintrag>` identified by `target`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn update_xml_comment(
+    xml: &str,
+    target: &EntryTarget<'_>,
+    comment: &str,
+    saved_at_rfc3339: &str,
+) -> anyhow::Result<String> {
+    update_xml_impl(
+        xml,
+        target,
+        EntryUpdate::SetComment { comment },
+        saved_at_rfc3339,
+    )
 }
 
 struct RawAbteilung {
@@ -342,6 +413,15 @@ impl RawEintrag {
             set_attr(&mut self.attrs, "kommentar", k);
         }
     }
+
+    fn set_comment(&mut self, comment: &str) {
+        let trimmed = comment.trim();
+        if trimmed.is_empty() {
+            self.attrs.retain(|(k, _)| k != "kommentar");
+        } else {
+            set_attr(&mut self.attrs, "kommentar", trimmed);
+        }
+    }
 }
 
 fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -373,12 +453,11 @@ fn collect_attrs(e: &BytesStart<'_>, drop_keys: &[&str]) -> anyhow::Result<Vec<(
     Ok(attrs)
 }
 
-fn update_xml_seconds_impl(
+fn update_xml_impl(
     xml: &str,
     target: &EntryTarget<'_>,
-    delta_seconds: i64,
+    update: EntryUpdate<'_>,
     saved_at_rfc3339: &str,
-    clamp_zero: bool,
 ) -> anyhow::Result<String> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
@@ -540,65 +619,125 @@ fn update_xml_seconds_impl(
 
     set_attr(&mut sctime_attrs, "date", saved_at_rfc3339);
 
-    // Apply delta to matching entry, creating missing hierarchy elements as needed.
-    let abt = if let Some(existing) = abteilungen
-        .iter_mut()
-        .find(|a| a.name() == Some(target.abteilung))
-    {
-        existing
-    } else {
-        abteilungen.push(RawAbteilung {
-            attrs: vec![("name".to_string(), target.abteilung.to_string())],
-            konten: Vec::new(),
-        });
-        abteilungen.last_mut().unwrap()
-    };
+    // Apply update to matching entry; create missing hierarchy only when adding time.
+    match update {
+        EntryUpdate::SetComment { comment } => {
+            let abt = abteilungen
+                .iter_mut()
+                .find(|a| a.name() == Some(target.abteilung))
+                .with_context(|| format!("abteilung '{}' not found", target.abteilung))?;
+            let konto = abt
+                .konten
+                .iter_mut()
+                .find(|k| k.name() == Some(target.konto))
+                .with_context(|| format!("konto '{}' not found", target.konto))?;
+            let unter = konto
+                .unterkonten
+                .iter_mut()
+                .find(|u| u.name() == Some(target.unterkonto))
+                .with_context(|| format!("unterkonto '{}' not found", target.unterkonto))?;
+            let expected_nummer = target.nummer;
+            let eintrag = unter
+                .eintraege
+                .iter_mut()
+                .find(|e| match expected_nummer {
+                    Some(n) => e.nummer() == n,
+                    None => true,
+                })
+                .with_context(|| {
+                    format!(
+                        "entry #{} not found in '{} / {} / {}'",
+                        expected_nummer.unwrap_or(0),
+                        target.abteilung,
+                        target.konto,
+                        target.unterkonto
+                    )
+                })?;
+            eintrag.set_comment(comment);
+        }
+        EntryUpdate::AddSeconds {
+            delta_seconds,
+            clamp_zero,
+        } => {
+            let abt = if let Some(existing) = abteilungen
+                .iter_mut()
+                .find(|a| a.name() == Some(target.abteilung))
+            {
+                existing
+            } else {
+                abteilungen.push(RawAbteilung {
+                    attrs: vec![("name".to_string(), target.abteilung.to_string())],
+                    konten: Vec::new(),
+                });
+                abteilungen.last_mut().unwrap()
+            };
 
-    let konto = if let Some(existing) = abt
-        .konten
-        .iter_mut()
-        .find(|k| k.name() == Some(target.konto))
-    {
-        existing
-    } else {
-        abt.konten.push(RawKonto {
-            attrs: vec![("name".to_string(), target.konto.to_string())],
-            unterkonten: Vec::new(),
-        });
-        abt.konten.last_mut().unwrap()
-    };
+            let konto = if let Some(existing) = abt
+                .konten
+                .iter_mut()
+                .find(|k| k.name() == Some(target.konto))
+            {
+                existing
+            } else {
+                abt.konten.push(RawKonto {
+                    attrs: vec![("name".to_string(), target.konto.to_string())],
+                    unterkonten: Vec::new(),
+                });
+                abt.konten.last_mut().unwrap()
+            };
 
-    let unter = if let Some(existing) = konto
-        .unterkonten
-        .iter_mut()
-        .find(|u| u.name() == Some(target.unterkonto))
-    {
-        existing
-    } else {
-        konto.unterkonten.push(RawUnterkonto {
-            attrs: vec![("name".to_string(), target.unterkonto.to_string())],
-            eintraege: Vec::new(),
-        });
-        konto.unterkonten.last_mut().unwrap()
-    };
+            let unter = if let Some(existing) = konto
+                .unterkonten
+                .iter_mut()
+                .find(|u| u.name() == Some(target.unterkonto))
+            {
+                existing
+            } else {
+                konto.unterkonten.push(RawUnterkonto {
+                    attrs: vec![("name".to_string(), target.unterkonto.to_string())],
+                    eintraege: Vec::new(),
+                });
+                konto.unterkonten.last_mut().unwrap()
+            };
 
-    let expected_nummer = target.nummer;
-    let eintrag = if let Some(existing) = unter.eintraege.iter_mut().find(|e| match expected_nummer
-    {
-        Some(n) => e.nummer() == n,
-        None => true,
-    }) {
-        existing
-    } else {
-        unter.eintraege.push(RawEintrag {
-            attrs: vec![(
-                "nummer".to_string(),
-                expected_nummer.unwrap_or(0).to_string(),
-            )],
-        });
-        unter.eintraege.last_mut().unwrap()
-    };
-    eintrag.apply_delta(delta_seconds, target.kommentar, clamp_zero);
+            let eintrag = if let Some(expected_nummer) = target.nummer {
+                if let Some(existing) =
+                    unter.eintraege.iter_mut().find(|e| e.nummer() == expected_nummer)
+                {
+                    existing
+                } else {
+                    unter.eintraege.push(RawEintrag {
+                        attrs: vec![("nummer".to_string(), expected_nummer.to_string())],
+                    });
+                    unter.eintraege.last_mut().unwrap()
+                }
+            } else {
+                // When tracking by account without an explicit `nummer`, keep entries
+                // with different comments separate by matching on comment text.
+                let wanted_comment = target.kommentar.map(str::trim).unwrap_or("");
+                let matched_idx = unter
+                    .eintraege
+                    .iter()
+                    .position(|e| e.kommentar().map(str::trim).unwrap_or("") == wanted_comment);
+                if let Some(idx) = matched_idx {
+                    &mut unter.eintraege[idx]
+                } else {
+                    let next_nummer = unter
+                        .eintraege
+                        .iter()
+                        .map(RawEintrag::nummer)
+                        .max()
+                        .map(|n| n + 1)
+                        .unwrap_or(0);
+                    unter.eintraege.push(RawEintrag {
+                        attrs: vec![("nummer".to_string(), next_nummer.to_string())],
+                    });
+                    unter.eintraege.last_mut().unwrap()
+                }
+            };
+            eintrag.apply_delta(delta_seconds, target.kommentar, clamp_zero);
+        }
+    }
 
     // Strip empty placeholder entries (e.g. personal accounts carried over by sctime).
     for abt in &mut abteilungen {
@@ -961,5 +1100,108 @@ mod tests {
         assert_eq!(entries[1].sekunden, 0);
         assert_eq!(entries[1].abzurechnende_sekunden, 0);
         assert_eq!(entries[1].kommentar, Some("second"));
+    }
+
+    #[test]
+    fn updates_comment_for_specific_entry_among_same_account_entries() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE settings>
+<sctime>
+ <abteilung name="A">
+  <konto name="K">
+   <unterkonto name="U">
+    <eintrag nummer="0" sekunden="3600" abzurechnende_sekunden="3600" kommentar="first"/>
+    <eintrag nummer="1" sekunden="1800" abzurechnende_sekunden="1800" kommentar="second"/>
+   </unterkonto>
+  </konto>
+ </abteilung>
+</sctime>"#;
+
+        let target = EntryTarget {
+            abteilung: "A",
+            konto: "K",
+            unterkonto: "U",
+            nummer: Some(1),
+            kommentar: Some("second"),
+        };
+
+        let updated = update_xml_comment(xml, &target, "renamed task", "2026-12-22T09:00:00Z")
+            .expect("comment update should succeed");
+        let parsed = parse_xml(&updated).expect("updated XML should parse");
+        let entries = parsed.active_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].nummer, 0);
+        assert_eq!(entries[0].sekunden, 3600);
+        assert_eq!(entries[0].kommentar, Some("first"));
+        assert_eq!(entries[1].nummer, 1);
+        assert_eq!(entries[1].sekunden, 1800);
+        assert_eq!(entries[1].kommentar, Some("renamed task"));
+
+        // Clearing a comment removes the attribute while keeping booked seconds.
+        let cleared = update_xml_comment(&updated, &target, "   ", "2026-12-22T09:01:00Z")
+            .expect("comment clear should succeed");
+        let parsed2 = parse_xml(&cleared).expect("cleared XML should parse");
+        let entries2 = parsed2.active_entries();
+        assert_eq!(entries2[1].sekunden, 1800);
+        assert_eq!(entries2[1].kommentar, None);
+    }
+
+    #[test]
+    fn separates_entries_with_different_comments_for_same_account() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sctime>
+ <abteilung name="A">
+  <konto name="K">
+   <unterkonto name="U">
+    <eintrag nummer="0" sekunden="3600" abzurechnende_sekunden="3600" kommentar="bugfix"/>
+   </unterkonto>
+  </konto>
+ </abteilung>
+</sctime>"#;
+
+        let review = EntryTarget {
+            abteilung: "A",
+            konto: "K",
+            unterkonto: "U",
+            nummer: None,
+            kommentar: Some("code review"),
+        };
+        let after_review = update_xml_add_seconds(xml, &review, 1200, "2026-12-22T09:00:00Z")
+            .expect("adding different comment entry should succeed");
+        let after_more_bugfix = update_xml_add_seconds(
+            &after_review,
+            &EntryTarget {
+                abteilung: "A",
+                konto: "K",
+                unterkonto: "U",
+                nummer: None,
+                kommentar: Some("bugfix"),
+            },
+            600,
+            "2026-12-22T09:10:00Z",
+        )
+        .expect("adding to matching comment entry should succeed");
+
+        let parsed = parse_xml(&after_more_bugfix).expect("updated XML should parse");
+        let entries = parsed.active_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].nummer, 0);
+        assert_eq!(entries[0].sekunden, 4200);
+        assert_eq!(entries[0].kommentar, Some("bugfix"));
+        assert_eq!(entries[1].nummer, 1);
+        assert_eq!(entries[1].sekunden, 1200);
+        assert_eq!(entries[1].kommentar, Some("code review"));
+    }
+
+    #[test]
+    fn errors_when_editing_comment_for_missing_entry() {
+        let target = EntryTarget {
+            abteilung: "Missing",
+            konto: "K",
+            unterkonto: "U",
+            nummer: Some(0),
+            kommentar: None,
+        };
+        assert!(update_xml_comment(SAMPLE_XML, &target, "note", "2026-12-22T09:00:00Z").is_err());
     }
 }
