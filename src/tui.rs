@@ -67,16 +67,28 @@ struct DeletePrompt {
     kommentar: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddEntryField {
+    Date,
+    Duration,
+    Comment,
+}
+
 enum AddEntryStep {
+    PickDate {
+        input: String,
+        error: Option<String>,
+    },
     PickAccount {
         filter: String,
         selected: usize,
     },
     EnterDetails {
         record: Box<CsvAccountRecord>,
+        date_input: String,
         duration: String,
         comment: String,
-        editing_comment: bool,
+        active_field: AddEntryField,
         error: Option<String>,
     },
 }
@@ -304,6 +316,9 @@ impl App {
             KeyCode::Char('a') => self.focus = Focus::Accounts,
             KeyCode::Char('s') => self.open_save_prompt(),
             KeyCode::Char('n') => self.open_add_prompt(self.focus == Focus::Accounts),
+            KeyCode::Char('N') if self.focus != Focus::Accounts => {
+                self.open_add_for_date_prompt();
+            }
             KeyCode::Char('e') => self.open_edit_prompt(EditMode::Time),
             KeyCode::Char('d') | KeyCode::Delete if self.focus == Focus::Entries => {
                 self.open_delete_prompt();
@@ -385,7 +400,7 @@ impl App {
             .map(|(d, p)| (d, p.clone()))
             .unwrap_or_else(|| {
                 let d = self.anchor;
-                (d, tracker::resolve_day_xml_path(&self.sctime_dir, d))
+                (d, self.resolve_day_path(d))
             });
         self.add_prompt = Some(AddEntryPrompt {
             temp_account,
@@ -396,6 +411,35 @@ impl App {
                 selected: 0,
             },
         });
+    }
+
+    fn open_add_for_date_prompt(&mut self) {
+        if self.catalog.is_empty() {
+            self.status_message = Some((
+                "No catalog entries in config.toml ([catalog].csv is empty)".to_string(),
+                false,
+            ));
+            return;
+        }
+        let yesterday = Local::now().date_naive() - Duration::days(1);
+        let path = self.resolve_day_path(yesterday);
+        self.add_prompt = Some(AddEntryPrompt {
+            temp_account: false,
+            date: yesterday,
+            path,
+            step: AddEntryStep::PickDate {
+                input: yesterday.format("%Y-%m-%d").to_string(),
+                error: None,
+            },
+        });
+    }
+
+    fn resolve_day_path(&self, date: NaiveDate) -> PathBuf {
+        self.days
+            .iter()
+            .find(|(d, _)| *d == date)
+            .map(|(_, p)| p.clone())
+            .unwrap_or_else(|| tracker::resolve_day_xml_path(&self.sctime_dir, date))
     }
 
     fn filtered_catalog_indices(&self, filter: &str) -> Vec<usize> {
@@ -421,8 +465,98 @@ impl App {
         let Some(prompt) = &self.add_prompt else {
             return;
         };
-        let is_pick = matches!(prompt.step, AddEntryStep::PickAccount { .. });
-        if is_pick {
+        let step_kind = match prompt.step {
+            AddEntryStep::PickDate { .. } => 0,
+            AddEntryStep::PickAccount { .. } => 1,
+            AddEntryStep::EnterDetails { .. } => 2,
+        };
+        if step_kind == 0 {
+            match key.code {
+                KeyCode::Esc => {
+                    self.add_prompt = None;
+                }
+                KeyCode::Left => {
+                    let today = Local::now().date_naive();
+                    if let Some(AddEntryPrompt {
+                        date,
+                        step: AddEntryStep::PickDate { input, error },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        let base = parse_date_input(input, today).unwrap_or(*date);
+                        let next = base - Duration::days(1);
+                        *date = next;
+                        *input = next.format("%Y-%m-%d").to_string();
+                        *error = None;
+                    }
+                }
+                KeyCode::Right => {
+                    let today = Local::now().date_naive();
+                    if let Some(AddEntryPrompt {
+                        date,
+                        step: AddEntryStep::PickDate { input, error },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        let base = parse_date_input(input, today).unwrap_or(*date);
+                        let next = base + Duration::days(1);
+                        *date = next;
+                        *input = next.format("%Y-%m-%d").to_string();
+                        *error = None;
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(AddEntryPrompt {
+                        step: AddEntryStep::PickDate { input, error },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        input.pop();
+                        *error = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    let input = match &self.add_prompt.as_ref().unwrap().step {
+                        AddEntryStep::PickDate { input, .. } => input.clone(),
+                        _ => unreachable!(),
+                    };
+                    let today = Local::now().date_naive();
+                    match parse_date_input(&input, today) {
+                        Ok(parsed_date) => {
+                            let path = self.resolve_day_path(parsed_date);
+                            if let Some(p) = &mut self.add_prompt {
+                                p.date = parsed_date;
+                                p.path = path;
+                                p.step = AddEntryStep::PickAccount {
+                                    filter: String::new(),
+                                    selected: 0,
+                                };
+                            }
+                        }
+                        Err(msg) => {
+                            if let Some(AddEntryPrompt {
+                                step: AddEntryStep::PickDate { error, .. },
+                                ..
+                            }) = &mut self.add_prompt
+                            {
+                                *error = Some(msg);
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(AddEntryPrompt {
+                        step: AddEntryStep::PickDate { input, error },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        input.push(c);
+                        *error = None;
+                    }
+                }
+                _ => {}
+            }
+        } else if step_kind == 1 {
             match key.code {
                 KeyCode::Esc => {
                     self.add_prompt = None;
@@ -502,11 +636,13 @@ impl App {
                             ));
                             tracing::info!(account = %name, "added temporary account");
                         } else if let Some(p) = &mut self.add_prompt {
+                            let date_input = p.date.format("%Y-%m-%d").to_string();
                             p.step = AddEntryStep::EnterDetails {
                                 record: Box::new(record),
+                                date_input,
                                 duration: String::new(),
                                 comment: String::new(),
-                                editing_comment: false,
+                                active_field: AddEntryField::Duration,
                                 error: None,
                             };
                         }
@@ -544,18 +680,41 @@ impl App {
                         };
                     }
                 }
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                KeyCode::Tab | KeyCode::Down => {
                     if let Some(AddEntryPrompt {
                         step:
                             AddEntryStep::EnterDetails {
-                                editing_comment,
+                                active_field,
                                 error,
                                 ..
                             },
                         ..
                     }) = &mut self.add_prompt
                     {
-                        *editing_comment = !*editing_comment;
+                        *active_field = match *active_field {
+                            AddEntryField::Date => AddEntryField::Duration,
+                            AddEntryField::Duration => AddEntryField::Comment,
+                            AddEntryField::Comment => AddEntryField::Date,
+                        };
+                        *error = None;
+                    }
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    if let Some(AddEntryPrompt {
+                        step:
+                            AddEntryStep::EnterDetails {
+                                active_field,
+                                error,
+                                ..
+                            },
+                        ..
+                    }) = &mut self.add_prompt
+                    {
+                        *active_field = match *active_field {
+                            AddEntryField::Date => AddEntryField::Comment,
+                            AddEntryField::Duration => AddEntryField::Date,
+                            AddEntryField::Comment => AddEntryField::Duration,
+                        };
                         *error = None;
                     }
                 }
@@ -563,76 +722,125 @@ impl App {
                     if let Some(AddEntryPrompt {
                         step:
                             AddEntryStep::EnterDetails {
+                                date_input,
                                 duration,
                                 comment,
-                                editing_comment,
+                                active_field,
                                 error,
                                 ..
                             },
                         ..
                     }) = &mut self.add_prompt
                     {
-                        if *editing_comment {
-                            comment.pop();
-                        } else {
-                            duration.pop();
+                        match active_field {
+                            AddEntryField::Date => {
+                                date_input.pop();
+                            }
+                            AddEntryField::Duration => {
+                                duration.pop();
+                            }
+                            AddEntryField::Comment => {
+                                comment.pop();
+                            }
                         }
                         *error = None;
                     }
                 }
                 KeyCode::Enter => {
-                    let editing_comment = match &self.add_prompt.as_ref().unwrap().step {
-                        AddEntryStep::EnterDetails {
-                            editing_comment, ..
-                        } => *editing_comment,
+                    let active_field = match &self.add_prompt.as_ref().unwrap().step {
+                        AddEntryStep::EnterDetails { active_field, .. } => *active_field,
                         _ => unreachable!(),
                     };
-                    if !editing_comment {
-                        if let Some(AddEntryPrompt {
-                            step:
-                                AddEntryStep::EnterDetails {
-                                    duration,
-                                    editing_comment,
-                                    error,
-                                    ..
-                                },
-                            ..
-                        }) = &mut self.add_prompt
-                        {
-                            match parse_duration_delta(duration) {
-                                Ok(secs) if secs > 0 => {
-                                    *editing_comment = true;
-                                    *error = None;
-                                }
-                                Ok(_) => {
-                                    *error = Some("Duration must be positive".to_string());
+                    match active_field {
+                        AddEntryField::Date => {
+                            let date_input = match &self.add_prompt.as_ref().unwrap().step {
+                                AddEntryStep::EnterDetails { date_input, .. } => date_input.clone(),
+                                _ => unreachable!(),
+                            };
+                            let today = Local::now().date_naive();
+                            match parse_date_input(&date_input, today) {
+                                Ok(parsed_date) => {
+                                    let path = self.resolve_day_path(parsed_date);
+                                    if let Some(AddEntryPrompt {
+                                        date,
+                                        path: prompt_path,
+                                        step:
+                                            AddEntryStep::EnterDetails {
+                                                date_input,
+                                                active_field,
+                                                error,
+                                                ..
+                                            },
+                                        ..
+                                    }) = &mut self.add_prompt
+                                    {
+                                        *date = parsed_date;
+                                        *prompt_path = path;
+                                        *date_input = parsed_date.format("%Y-%m-%d").to_string();
+                                        *active_field = AddEntryField::Duration;
+                                        *error = None;
+                                    }
                                 }
                                 Err(msg) => {
-                                    *error = Some(msg);
+                                    if let Some(AddEntryPrompt {
+                                        step: AddEntryStep::EnterDetails { error, .. },
+                                        ..
+                                    }) = &mut self.add_prompt
+                                    {
+                                        *error = Some(msg);
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        self.submit_add_prompt();
+                        AddEntryField::Duration => {
+                            if let Some(AddEntryPrompt {
+                                step:
+                                    AddEntryStep::EnterDetails {
+                                        duration,
+                                        active_field,
+                                        error,
+                                        ..
+                                    },
+                                ..
+                            }) = &mut self.add_prompt
+                            {
+                                match parse_duration_delta(duration) {
+                                    Ok(secs) if secs > 0 => {
+                                        *active_field = AddEntryField::Comment;
+                                        *error = None;
+                                    }
+                                    Ok(_) => {
+                                        *error = Some("Duration must be positive".to_string());
+                                    }
+                                    Err(msg) => {
+                                        *error = Some(msg);
+                                    }
+                                }
+                            }
+                        }
+                        AddEntryField::Comment => {
+                            self.submit_add_prompt();
+                        }
                     }
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     if let Some(AddEntryPrompt {
                         step:
                             AddEntryStep::EnterDetails {
+                                date_input,
                                 duration,
                                 comment,
-                                editing_comment,
+                                active_field,
                                 error,
                                 ..
                             },
                         ..
                     }) = &mut self.add_prompt
                     {
-                        if *editing_comment {
-                            comment.push(c);
-                        } else {
-                            duration.push(c);
+                        match active_field {
+                            AddEntryField::Date => date_input.push(c),
+                            AddEntryField::Duration => duration.push(c),
+                            AddEntryField::Comment => comment.push(c),
                         }
                         *error = None;
                     }
@@ -644,11 +852,10 @@ impl App {
 
     fn submit_add_prompt(&mut self) {
         let Some(AddEntryPrompt {
-            date,
-            path,
             step:
                 AddEntryStep::EnterDetails {
                     record,
+                    date_input,
                     duration,
                     comment,
                     ..
@@ -657,6 +864,21 @@ impl App {
         }) = &self.add_prompt
         else {
             return;
+        };
+
+        let today = Local::now().date_naive();
+        let date = match parse_date_input(date_input, today) {
+            Ok(d) => d,
+            Err(msg) => {
+                if let Some(AddEntryPrompt {
+                    step: AddEntryStep::EnterDetails { error, .. },
+                    ..
+                }) = &mut self.add_prompt
+                {
+                    *error = Some(msg);
+                }
+                return;
+            }
         };
 
         let seconds = match parse_duration_delta(duration) {
@@ -683,8 +905,7 @@ impl App {
             }
         };
 
-        let date = *date;
-        let path = path.clone();
+        let path = self.resolve_day_path(date);
         let record = record.clone();
         let comment_trimmed = comment.trim().to_string();
         let comment_opt = (!comment_trimmed.is_empty()).then_some(comment_trimmed.as_str());
@@ -1511,6 +1732,55 @@ impl App {
 
         let area = frame.area();
         match &prompt.step {
+            AddEntryStep::PickDate { input, error } => {
+                let width = area.width.min(68);
+                let height = area.height.min(if error.is_some() { 7 } else { 6 });
+                let popup = Rect {
+                    x: area.x + (area.width.saturating_sub(width)) / 2,
+                    y: area.y + (area.height.saturating_sub(height)) / 2,
+                    width,
+                    height,
+                };
+                frame.render_widget(Clear, popup);
+
+                let mut lines = vec![
+                    Line::from(vec![
+                        Span::styled(
+                            "Date: ",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(input),
+                        Span::styled("_", Style::default().fg(Color::Yellow)),
+                    ]),
+                    Line::from(Span::styled(
+                        "Examples: YYYY-MM-DD, DD.MM.YYYY, yesterday, today, -2d (←/→ ±1d)",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    Line::from(vec![
+                        Span::styled("←/→", Style::default().fg(Color::Yellow)),
+                        Span::raw(": ±1 day   "),
+                        Span::styled("Enter", Style::default().fg(Color::Green)),
+                        Span::raw(": Next   "),
+                        Span::styled("Esc", Style::default().fg(Color::Yellow)),
+                        Span::raw(": Cancel"),
+                    ]),
+                ];
+
+                if let Some(err) = error {
+                    lines.push(Line::from(Span::styled(
+                        err.clone(),
+                        Style::default().fg(Color::Red),
+                    )));
+                }
+
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(" Add Entry for Date ");
+                frame.render_widget(Paragraph::new(lines).block(block), popup);
+            }
             AddEntryStep::PickAccount { filter, selected } => {
                 let width = area.width.min(92);
                 let height = area.height.min(18);
@@ -1624,13 +1894,14 @@ impl App {
             }
             AddEntryStep::EnterDetails {
                 record,
+                date_input,
                 duration,
                 comment,
-                editing_comment,
+                active_field,
                 error,
             } => {
                 let width = area.width.min(68);
-                let height = area.height.min(if error.is_some() { 9 } else { 8 });
+                let height = area.height.min(if error.is_some() { 10 } else { 9 });
                 let popup = Rect {
                     x: area.x + (area.width.saturating_sub(width)) / 2,
                     y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -1639,26 +1910,33 @@ impl App {
                 };
                 frame.render_widget(Clear, popup);
 
-                let dur_cursor = if !editing_comment { "_" } else { "" };
-                let com_cursor = if *editing_comment { "_" } else { "" };
-                let dur_style = if !editing_comment {
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
+                let active_style = Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD);
+                let inactive_style = Style::default().fg(Color::DarkGray);
+
+                let date_cursor = if *active_field == AddEntryField::Date { "_" } else { "" };
+                let dur_cursor = if *active_field == AddEntryField::Duration { "_" } else { "" };
+                let com_cursor = if *active_field == AddEntryField::Comment { "_" } else { "" };
+                let date_style = if *active_field == AddEntryField::Date {
+                    active_style
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    inactive_style
                 };
-                let com_style = if *editing_comment {
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
+                let dur_style = if *active_field == AddEntryField::Duration {
+                    active_style
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    inactive_style
+                };
+                let com_style = if *active_field == AddEntryField::Comment {
+                    active_style
+                } else {
+                    inactive_style
                 };
 
                 let mut lines = vec![
                     Line::from(vec![
-                        Span::styled("Account: ", Style::default().fg(Color::DarkGray)),
+                        Span::styled("Account:  ", Style::default().fg(Color::DarkGray)),
                         Span::styled(
                             format!(
                                 "{} / {} / {} (KSt {})",
@@ -1673,6 +1951,11 @@ impl App {
                         ),
                     ]),
                     Line::from(vec![
+                        Span::styled("Date:     ", date_style),
+                        Span::raw(date_input),
+                        Span::styled(date_cursor, Style::default().fg(Color::Yellow)),
+                    ]),
+                    Line::from(vec![
                         Span::styled("Duration: ", dur_style),
                         Span::raw(duration),
                         Span::styled(dur_cursor, Style::default().fg(Color::Yellow)),
@@ -1683,7 +1966,7 @@ impl App {
                         Span::styled(com_cursor, Style::default().fg(Color::Yellow)),
                     ]),
                     Line::from(Span::styled(
-                        "Duration examples: 30m, 1h 15m, 1:30, 45 (min)",
+                        "Date: YYYY-MM-DD, yesterday, -2d  |  Duration: 30m, 1h 15m, 1:30",
                         Style::default().fg(Color::DarkGray),
                     )),
                     Line::from(vec![
@@ -2319,6 +2602,8 @@ impl App {
                 lbl(": Reload  "),
                 key("n"),
                 lbl(": New  "),
+                key("N"),
+                lbl(": Date  "),
                 key("a"),
                 lbl(": Accounts  "),
                 key("s"),
@@ -2338,6 +2623,8 @@ impl App {
                 lbl(": ±15m  "),
                 key("n"),
                 lbl(": New  "),
+                key("N"),
+                lbl(": Date  "),
                 key("r"),
                 lbl(": Reload  "),
                 key("a"),
@@ -2477,6 +2764,46 @@ fn prompt_to_owned_data(prompt: &EditPrompt) -> EditPrompt {
         input: prompt.input.clone(),
         error: None,
     }
+}
+
+/// Parse a user-entered date string: `YYYY-MM-DD`, `DD.MM.YYYY`, `today`,
+/// `yesterday`, or a day offset relative to `today` like `-1d`, `-3d`, `-1`, `+1d`.
+pub fn parse_date_input(input: &str, today: NaiveDate) -> Result<NaiveDate, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a date (YYYY-MM-DD, yesterday, or -Nd)".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "today" {
+        return Ok(today);
+    }
+    if lower == "yesterday" {
+        return Ok(today - Duration::days(1));
+    }
+
+    if let Some(rest) = lower
+        .strip_prefix('-')
+        .or_else(|| lower.strip_prefix('+'))
+    {
+        let sign = if lower.starts_with('-') { -1i64 } else { 1i64 };
+        let num_str = rest.strip_suffix('d').unwrap_or(rest).trim();
+        if !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit()) {
+            let days = num_str
+                .parse::<i64>()
+                .map_err(|_| format!("Invalid day offset '{trimmed}'"))?;
+            return Ok(today + Duration::days(sign * days));
+        }
+    }
+
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Ok(date);
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%d.%m.%Y") {
+        return Ok(date);
+    }
+
+    Err("Use YYYY-MM-DD, DD.MM.YYYY, yesterday, or -Nd (e.g. -2d)".to_string())
 }
 
 /// Parse a signed duration delta such as `+15m`, `-30m`, `+1h 20m`, `-1:00`,
@@ -3262,5 +3589,122 @@ MomCorp;4712;slurm-corp;Farnsworth;Hermes;;;Slurm_Factory;Farnsworth;;Projekt;Sl
         });
         app.handle_mouse(click(accounts_area.x + 1, accounts_area.y + 1));
         assert_eq!(app.focus, Focus::Days);
+    }
+
+    #[test]
+    fn parses_date_inputs() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        assert_eq!(parse_date_input("today", today).unwrap(), today);
+        assert_eq!(
+            parse_date_input("yesterday", today).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()
+        );
+        assert_eq!(
+            parse_date_input("-1d", today).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()
+        );
+        assert_eq!(
+            parse_date_input("-3", today).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 22).unwrap()
+        );
+        assert_eq!(
+            parse_date_input("2026-12-20", today).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 20).unwrap()
+        );
+        assert_eq!(
+            parse_date_input("20.12.2026", today).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 20).unwrap()
+        );
+        assert!(parse_date_input("", today).is_err());
+        assert!(parse_date_input("not-a-date", today).is_err());
+    }
+
+    #[test]
+    fn adds_entry_for_new_older_day_via_date_prompt() {
+        let dir = std::env::temp_dir().join("bender_tui_older_day_prompt_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg: Config = toml::from_str(
+            r#"
+[catalog]
+csv = '''
+Bereich;Kostenstelle;Kontenname;Verantwortlicher fuers Konto;stellvertretender Verantwortlicher fuers Konto;abgerechnet bis;keine Eintraege vor;Name des Unterkontos;Verantwortlicher fuers Unterkonto;stellvertretender Verantwortlicher fuers Unterkonto;TAV-Kategorie;Beschreibung
+Planet Express;4711;robot-bending;Fry;Leela;;;Girder_Bending_3026;Fry;;Intern;Girder bending
+'''
+"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(Vec::new(), cfg, None, dir.clone());
+        app.handle_key(KeyEvent::from(KeyCode::Char('N')));
+        assert!(matches!(
+            app.add_prompt.as_ref().unwrap().step,
+            AddEntryStep::PickDate { .. }
+        ));
+
+        // Clear pre-filled date and type an explicit older date
+        if let Some(AddEntryPrompt {
+            step: AddEntryStep::PickDate { input, .. },
+            ..
+        }) = &mut app.add_prompt
+        {
+            *input = "2026-12-20".to_string();
+        }
+        app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.add_prompt.as_ref().unwrap().step,
+            AddEntryStep::PickAccount { .. }
+        ));
+
+        // Pick the account, enter 45m + comment
+        app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
+        for c in "45m".chars() {
+            app.handle_add_prompt_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
+        for c in "missed yesterday".chars() {
+            app.handle_add_prompt_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_add_prompt_key(KeyEvent::from(KeyCode::Enter));
+
+        assert!(app.add_prompt.is_none());
+        let expected_date = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let expected_file = dir.join("zeit-2026-12-20.xml");
+        assert!(expected_file.exists());
+        assert_eq!(app.selected_day().unwrap().0, expected_date);
+
+        let parsed = xml::parse_file(&expected_file).unwrap();
+        assert_eq!(parsed.total_seconds(), 2700);
+        assert_eq!(
+            parsed.active_entries()[0].kommentar,
+            Some("missed yesterday")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_pick_date_prompt_without_panicking() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let cfg: Config = toml::from_str(
+            r#"
+[catalog]
+csv = '''
+Bereich;Kostenstelle;Kontenname;Verantwortlicher fuers Konto;stellvertretender Verantwortlicher fuers Konto;abgerechnet bis;keine Eintraege vor;Name des Unterkontos;Verantwortlicher fuers Unterkonto;stellvertretender Verantwortlicher fuers Unterkonto;TAV-Kategorie;Beschreibung
+Planet Express;4711;robot-bending;Fry;Leela;;;Girder_Bending_3026;Fry;;Intern;Girder bending
+'''
+"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(sample_days(), cfg, None, PathBuf::from("/tmp/bender_unused"));
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        app.open_add_for_date_prompt();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
     }
 }
